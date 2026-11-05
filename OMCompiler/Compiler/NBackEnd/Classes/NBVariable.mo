@@ -53,11 +53,13 @@ public
   import BackendExtension = NFBackendExtension;
   import NFBackendExtension.{BackendInfo, StateSelect, TearingSelect, VariableAttributes, VariableKind, OptimizerExpression};
   import NFBinding.Binding;
+  import Call = NFCall;
   import Ceval = NFCeval;
   import Class = NFClass;
   import ComponentRef = NFComponentRef;
   import Dimension = NFDimension;
   import Expression = NFExpression;
+  import NFFunction.Function;
   import NFInstNode.InstNode;
   import Prefixes = NFPrefixes;
   import Scalarize = NFScalarize;
@@ -1227,6 +1229,19 @@ function isJacobianResultVar
     b := StringUtil.startsWith(ComponentRef.firstName(getVarName(var_ptr)), FUNCTION_STR);
   end isFunctionAlias;
 
+  function isFunctionAliasOrElement
+    "true for function alias variables and the elements of function alias records"
+    input Pointer<Variable> var_ptr;
+    output Boolean b;
+  algorithm
+    b := match getParent(var_ptr)
+      local
+        Pointer<Variable> parent;
+      case SOME(parent) then isFunctionAliasOrElement(parent);
+      else isFunctionAlias(var_ptr);
+    end match;
+  end isFunctionAliasOrElement;
+
   function isClockAlias
     extends checkVar;
   algorithm
@@ -1956,6 +1971,11 @@ function isJacobianResultVar
     protected
       Expression new_exp;
     algorithm
+      // explicitly impure calls are not evaluated during translation
+      if Expression.contains(exp, isExplicitlyImpureCall) then
+        b := false;
+        return;
+      end if;
       b := Expression.isLiteralXML(exp);
       if not b or (resizable and not Expression.isLiteral(exp)) then
         // try to extract literal from array constructor (use dummy map, there should not be any new iterators)
@@ -2750,6 +2770,7 @@ function isJacobianResultVar
 
       /* state order for differentiation and index reduction */
       UnorderedMap<ComponentRef, ComponentRef> state_order;
+      Boolean resizable                   "true if the model has resizable parameters, set by Resizable.resize";
     end VAR_DATA_SIM;
 
     record VAR_DATA_JAC
@@ -3143,6 +3164,18 @@ protected
   algorithm
     Pointer.update(acc, getVarName(var) :: Pointer.access(acc));
   end getVarNameTraverse;
+
+  function isExplicitlyImpureCall
+    input Expression exp;
+    output Boolean b;
+  algorithm
+    b := match exp
+      local
+        Function fn;
+      case Expression.CALL(call = Call.TYPED_CALL(fn = fn)) then Function.isExplicitlyImpure(fn);
+      else false;
+    end match;
+  end isExplicitlyImpureCall;
 
   annotation(__OpenModelica_Interface="nbackend");
 end NBVariable;

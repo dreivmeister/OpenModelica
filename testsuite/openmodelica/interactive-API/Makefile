@@ -74,6 +74,7 @@ getInstanceDiagram3.mos \
 getInstanceDiagram4.mos \
 getClassNames.mos \
 getCommandLineOptions.mos \
+NewBackendFlagsReset.mos \
 getComponentCondition.mos \
 GetComponents.mos \
 getComponentsTestNF.mos \
@@ -160,6 +161,7 @@ ReverseLookup2.mos \
 ReverseLookup3.mos \
 RunScript.mos \
 saveShort.mos \
+ScriptTypeNameIterators.mos \
 saveTotalModel.mos \
 saveTotalModel2.mos \
 saveTotalModel3.mos \

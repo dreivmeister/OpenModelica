@@ -97,6 +97,7 @@ uniontype Sparsity
   "the new resizable sparsity pattern for the NB"
   record SPARSITY
     list<SparsityRow> rows;
+    Boolean resizable "the model has variables with resizable dimensions";
   end SPARSITY;
 
   record EMPTY
@@ -199,7 +200,6 @@ uniontype SimCode
     Option<FmiSimulationFlags> fmiSimulationFlags;
     PartitionData partitionData;
     Option<DaeModeData> daeModeData;
-    list<SimEqSystem> inlineEquations;
     Boolean scalarized;
     list<FmiFigure> fmiFigures "set by SimCodeUtil.addFMI3Figures for an FMI 3.0 export";
   end SIMCODE;
@@ -326,6 +326,7 @@ uniontype ModelInfo "Container for metadata about a Modelica model."
     list<SimEqSystem> linearSystems;
     list<SimEqSystem> nonLinearSystems;
     list<UnitDefinition> unitDefinitions "export unitDefintion in modelDescription.xml";
+    Boolean resizable "the model has variables with resizable dimensions";
   end MODELINFO;
 end ModelInfo;
 

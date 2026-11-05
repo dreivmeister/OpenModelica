@@ -55,6 +55,7 @@ import Util;
 protected
 import AbsynUtil;
 import Array;
+import Autoconf;
 import AvlTreeCRToInt;
 import BaseHashTable;
 import ClassInf;
@@ -1489,7 +1490,7 @@ end isResizableSimVar;
 
 public function hasResizableVars
   input SimCode.ModelInfo modelInfo;
-  output Boolean b = SimCodeUtilShared.hasResizableVars(modelInfo);
+  output Boolean b = modelInfo.resizable;
 end hasResizableVars;
 
 public function resizableFixedSize
@@ -1542,19 +1543,18 @@ public function jacobianResultVars
   output list<SimCodeVar.SimVar> vars = {};
 protected
   HashTableCrefSimVar.HashTable ht;
-  list<DAE.ComponentRef> crefs = {};
   list<SimCode.SparsityRow> rows;
+  UnorderedSet<DAE.ComponentRef> crefs = UnorderedSet.new(ComponentReferenceBasics.hashComponentRef, ComponentReferenceBasics.crefEqual);
 algorithm
   try
     SOME(ht) := crefsHT;
     SimCode.SPARSITY(rows = rows) := sparsity;
     for row in rows loop
       for cr in row.solved_crefs loop
-        crefs := ComponentReference.crefStripSubs(cr) :: crefs;
+        UnorderedSet.add(ComponentReference.crefStripSubs(cr), crefs);
       end for;
     end for;
-    crefs := List.unique(listReverse(crefs));
-    vars := list(BaseHashTable.get(cr, ht) for cr in crefs);
+    vars := list(BaseHashTable.get(cr, ht) for cr in UnorderedSet.toList(crefs));
   else
     vars := {};
   end try;
@@ -3349,6 +3349,29 @@ algorithm
   end for;
   aliases := listReverse(aliases);
 end getFMI3VariableAliases;
+
+public constant list<String> fmuSourceLibraries = {"ModelicaStandardTables", "ModelicaIO", "ModelicaMatIO"}
+  "The libraries of Library annotations that an FMU compiles from its sources.";
+
+public function fmuExternalLibraries
+  "The libraries of Library annotations that an FMU does not carry as sources,
+   by name. zlib and HDF5 are only there for ModelicaMatIO, which the FMU
+   compiles without them."
+  input list<String> libs;
+  output list<String> names = {};
+protected
+  String name;
+algorithm
+  for lib in libs loop
+    if StringUtil.startsWith(lib, "-l") and not stringEqual(lib, Autoconf.hdf5Libs) then
+      name := substring(lib, 3, stringLength(lib));
+      if not (name == "zlib" or List.contains(fmuSourceLibraries, name, stringEqual) or List.contains(names, name, stringEqual)) then
+        names := name :: names;
+      end if;
+    end if;
+  end for;
+  names := listReverse(names);
+end fmuExternalLibraries;
 
 public function getFMI3Terminals
   "Collect the FMI 3.0 terminals from the exported SimVars. The flat-model type of

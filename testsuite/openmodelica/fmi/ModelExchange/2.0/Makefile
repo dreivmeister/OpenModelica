@@ -3,6 +3,11 @@ TEST = ../../../../rtest -v
 TESTFILES = \
 EnumerationTest.mos \
 ExportFMUCLI.mos \
+FmuFileNamePrefixDash.mos \
+FmuSparseSolvers.mos \
+FmuLinkLibraries.mos \
+FmuUserCFlags.mos \
+FmuUserTab.mos \
 fmi_attributes_01.mos \
 fmi_attributes_02.mos \
 fmi_attributes_03.mos \
@@ -87,6 +92,7 @@ BouncingBall.mos \
 DEPENDENCIES = \
 *.mo \
 *.mos \
+*.py \
 FMUResourceTest \
 Makefile \
 

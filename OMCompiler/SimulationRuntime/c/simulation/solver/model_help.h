@@ -49,7 +49,6 @@ DLLDataDirection extern double maxStepFactor;
 DLLDataDirection extern double steadyStateTol;
 DLLDataDirection extern const size_t SIZERINGBUFFER;
 DLLDataDirection extern int compiledInDAEMode;
-DLLDataDirection extern int compiledWithSymSolver;
 DLLDataDirection extern double numericalDifferentiationDeltaXlinearize;
 DLLDataDirection extern double numericalDifferentiationDeltaXsolver;
 DLLDataDirection extern double homAdaptBend;
@@ -123,6 +122,7 @@ void restoreExtrapolationDataOld(DATA *data);
 
 void setAllVarsToStart(SIMULATION_DATA *simulationData, const SIMULATION_INFO *simulationInfo, const MODEL_DATA *modelData);
 void setAllParamsToStart(SIMULATION_INFO *simulationInfo, const MODEL_DATA *modelData);
+void setStartToCurrentValues(DATA *data);
 
 void restoreOldValues(DATA *data);
 

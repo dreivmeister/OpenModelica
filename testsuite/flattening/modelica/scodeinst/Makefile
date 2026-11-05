@@ -54,6 +54,7 @@ BindingArray7.mo \
 BindingArray8.mo \
 BindingArray9.mo \
 BindingArray10.mo \
+BindingCycle1.mo \
 BindingInvalidType1.mo \
 BindingInvalidType2.mo \
 BindingInvalidType3.mo \
@@ -482,6 +483,7 @@ ExpandableConnector11.mo \
 ExpandableConnector12.mo \
 ExpandableConnector13.mo \
 ExpandableConnector14.mo \
+ExpandableConnector15.mo \
 ExpandableConnectorComplex1.mo \
 ExpandableConnectorFlow1.mo \
 ExpandableConnectorFlow2.mo \
@@ -1135,6 +1137,7 @@ RedeclareMod9.mo \
 RedeclareMod10.mo \
 RedeclareMod11.mo \
 RedeclareMod12.mo \
+RedeclareMod13.mo \
 RedeclareNonReplaceable1.mo \
 redeclare10.mo \
 redeclare11.mo \
@@ -1272,6 +1275,7 @@ VectorizeBindings3.mo \
 VectorizeBindings4.mo \
 VectorizeBindings5.mo \
 VectorizeBindings6.mo \
+VectorizeRaggedArrays.mos \
 VectorTest.mo \
 Visibility1.mo \
 Visibility2.mo \

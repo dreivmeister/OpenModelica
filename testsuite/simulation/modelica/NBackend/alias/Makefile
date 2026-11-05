@@ -26,9 +26,12 @@ AliasCyclic5.mos \
 AliasCyclic6.mos \
 AliasCyclic7.mos \
 AliasCyclic8.mos \
+AliasFollowUpWhen.mos \
 AliasStartPriority.mos \
 AliasArrayStartParameter.mos \
 RecordFieldConstantAlias.mos \
+AliasWhenInitial.mos \
+AliasZeroProduct.mos \
 
 # test that currently fail. Move up when fixed.
 # Run make failingtest

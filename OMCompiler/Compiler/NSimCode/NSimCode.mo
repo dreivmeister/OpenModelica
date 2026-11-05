@@ -78,6 +78,7 @@ protected
   // Backend imports
   import AliasInfo = NBStrongComponent.AliasInfo;
   import BackendDAE = NBackendDAE;
+  import BackendUtil = NBBackendUtil;
   import NBPartitioning.ClockedInfo;
   import BEquation = NBEquation;
   import NBEquation.{Equation, EquationPointer, EquationPointers, EqData, Iterator};
@@ -148,6 +149,7 @@ public
 
       UnorderedMap<AliasInfo, Integer> alias_map;
       UnorderedMap<Identifier, Integer> generic_call_map;
+      Boolean resizable "the model has variables with resizable dimensions";
     end SIM_CODE_INDICES;
   end SimCodeIndices;
 
@@ -184,7 +186,8 @@ public
       1,0,0,
       0,0,0,0,
       UnorderedMap.new<Integer>(AliasInfo.hash, AliasInfo.isEqual),
-      UnorderedMap.new<Integer>(Identifier.hash, Identifier.isEqual)
+      UnorderedMap.new<Integer>(Identifier.hash, Identifier.isEqual),
+      false
     );
   end EMPTY_SIM_CODE_INDICES;
 
@@ -242,7 +245,6 @@ public
       //PartitionData partitionData;
       EventInfo eventInfo;
       Option<DaeModeData> daeModeData                   "Simulation system in case of DAEMode";
-      list<SimStrongComponent.Block> inlineEquations; // ToDo: what exactly is this?
     end SIM_CODE;
 
     function toString
@@ -350,7 +352,6 @@ public
           UnorderedMap<ComponentRef, SimStrongComponent.Block> equation_map;
           Option<DaeModeData> daeModeData;
           SimJacobian jacA, jacB, jacC, jacD, jacF, jacH, jacAdjoint, jacLfg, jacMrf, jacR0;
-          list<SimStrongComponent.Block> inlineEquations; // ToDo: what exactly is this?
           mapExp collect_literals, index_delays;
           UnorderedMap<Expression, DelayBuffers> delay_map = UnorderedMap.new<DelayBuffers>(Expression.hash, Expression.isEqual);
           Pointer<Integer> delay_size = Pointer.create(0);
@@ -360,6 +361,7 @@ public
           algorithm
             // somehow this cannot be set at definition (metamodelica bug?)
             simCodeIndices := EMPTY_SIM_CODE_INDICES();
+            simCodeIndices.resizable := varData.resizable;
             funcMap := BackendDAE.getFunctionMap(bdae);
 
             // get and replace all literals in functions
@@ -435,7 +437,6 @@ public
             allSim := listAppend(List.flatten(list(SimStrongComponent.Block.collectEntwinedEquations(blck) for blck in allSim)), allSim);
 
             // ToDo add event system
-            inlineEquations := {};
 
             // ToDo:
             // this has to be adapted at some point SimCodeFuntion needs to be translated
@@ -580,8 +581,7 @@ public
               simcode_map               = simcode_map,
               equation_map              = equation_map,
               eventInfo                 = eventInfo,
-              daeModeData               = daeModeData,
-              inlineEquations           = inlineEquations
+              daeModeData               = daeModeData
             );
         then simCode;
 
@@ -674,7 +674,6 @@ public
         fmiSimulationFlags            = NONE(), // FMI stuff
         partitionData                 = OldSimCode.PARTITIONDATA(-1,{},{},{}),
         daeModeData                   = if isSome(simCode.daeModeData) then SOME(DaeModeData.convert(Util.getOption(simCode.daeModeData))) else NONE(),
-        inlineEquations               = {},
         scalarized                    = Flags.getConfigBool(Flags.SIM_CODE_SCALARIZE),
         fmiFigures                    = {});
     end convert;
@@ -698,7 +697,7 @@ public
           Boolean supported;
 
         case Expression.CALL(call = call as Call.TYPED_CALL(arguments = {_, _, _})) guard(isDelay(exp)) algorithm
-          delay_iters := list(it for it guard Expression.contains(exp, function isIteratorOf(names = SimIterator.names(it))) in iters);
+          delay_iters := list(it for it guard Expression.contains(exp, function BackendUtil.isIteratorOf(names = SimIterator.names(it))) in iters);
           delay_iters := List.sort(delay_iters, iteratorNameGt);
           names := List.flatten(list(SimIterator.names(it) for it in delay_iters));
           (_, n, supported) := SimIterator.flatIndex(delay_iters);
@@ -758,21 +757,10 @@ public
       end match;
     end isDelay;
 
-    function isIteratorOf
-      input Expression exp;
-      input list<ComponentRef> names;
-      output Boolean b;
-    algorithm
-      b := match exp
-        case Expression.CREF() then List.isMemberOnTrue(exp.cref, names, ComponentRef.isEqual);
-        else false;
-      end match;
-    end isIteratorOf;
-
     function isOtherIterator
       input Expression exp;
       input list<ComponentRef> names;
-      output Boolean b = Expression.isIterator(exp) and not isIteratorOf(exp, names);
+      output Boolean b = Expression.isIterator(exp) and not BackendUtil.isIteratorOf(exp, names);
     end isOtherIterator;
 
     function iteratorNameGt
@@ -887,6 +875,7 @@ public
       list<SimStrongComponent.Block> linearLoops;
       list<SimStrongComponent.Block> nonlinearLoops;
       //list<UnitDefinition> unitDefinitions "export unitDefintion in modelDescription.xml";
+      Boolean resizable                           "the model has variables with resizable dimensions";
     end MODEL_INFO;
 
     function toString
@@ -932,7 +921,8 @@ public
         nSpatialDistributions           = listLength(eventInfo.spatial_lst),
         hasLargeLinearEquationSystems   = true,
         linearLoops                     = linearLoops,
-        nonlinearLoops                  = nonlinearLoops);
+        nonlinearLoops                  = nonlinearLoops,
+        resizable                       = simCodeIndices.resizable);
     end create;
 
     function setSeedVars
@@ -982,7 +972,8 @@ public
         hasLargeLinearEquationSystems   = modelInfo.hasLargeLinearEquationSystems,
         linearSystems                   = SimStrongComponent.Block.convertList(modelInfo.linearLoops),
         nonLinearSystems                = SimStrongComponent.Block.convertList(modelInfo.nonlinearLoops),
-        unitDefinitions                 = {} // ToDo: add this once unit definitions are supported
+        unitDefinitions                 = {}, // ToDo: add this once unit definitions are supported
+        resizable                       = modelInfo.resizable
       );
     end convert;
   end ModelInfo;
