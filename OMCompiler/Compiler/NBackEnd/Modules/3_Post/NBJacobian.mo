@@ -80,6 +80,7 @@ protected
   import Matching = NBMatching;
   import Partition = NBPartition;
   import Replacements = NBReplacements;
+  import Resizable = NBResizable;
   import Slice = NBSlice;
   import Sorting = NBSorting;
   import StrongComponent = NBStrongComponent;
@@ -1036,6 +1037,7 @@ protected
       case StrongComponent.MULTI_COMPONENT()     then true;
       case StrongComponent.SLICED_COMPONENT()    then true;
       case StrongComponent.RESIZABLE_COMPONENT() then true;
+      case StrongComponent.GENERIC_COMPONENT()   then true;
       case StrongComponent.ALGEBRAIC_LOOP()      then true;
       case StrongComponent.ALIAS()               then isSupportedAdjointStrongComponent(comp.original);
       else false;
@@ -1445,6 +1447,56 @@ protected
     end match;
   end generateAdjointComponent;
 
+  function genericAdjointEquations
+    "The selected generic executions in reverse order, without changing the primal equation."
+    input Slice<NBEquation.EquationPointer> slice;
+    input UnorderedMap<Path, Function> funcMap;
+    output list<Equation> equations;
+  protected
+    Pointer<Equation> eqPtr = Slice.getT(slice);
+    Equation eq = Pointer.access(eqPtr), selected;
+    Iterator iter;
+    Option<Iterator> restricted;
+    list<Integer> sizes;
+  algorithm
+    if listEmpty(slice.indices) then
+      equations := {eq};
+      return;
+    end if;
+
+    if not Equation.isForEquation(eqPtr) then
+      Error.addMessage(Error.INTERNAL_ERROR, {getInstanceName() + " expected a for-equation: " + Equation.toString(eq)});
+      fail();
+    end if;
+    iter := Equation.getForIterator(eq);
+    if Equation.size(eqPtr, true) <> Iterator.size(iter, true) then
+      Error.addMessage(Error.INTERNAL_ERROR, {getInstanceName() + " does not support partial generic slices with non-scalar bodies: " + Slice.toString(slice, function Equation.pointerToString(str = ""))});
+      fail();
+    end if;
+
+    if Flags.getConfigBool(Flags.RESIZABLE_ARRAYS) and Iterator.isResizable(iter) then
+      restricted := Resizable.restrictIterator(iter, slice.indices);
+      if isNone(restricted) then
+        Error.addMessage(Error.INTERNAL_ERROR, {getInstanceName() + " cannot restrict the resizable generic slice: " + Slice.toString(slice, function Equation.pointerToString(str = ""))});
+        fail();
+      end if;
+      eq := match eq
+        case Equation.FOR_EQUATION() algorithm
+          eq.iter := Util.getOption(restricted);
+        then eq;
+      end match;
+      equations := {eq};
+    else
+      sizes := Equation.sizes(eqPtr, Flags.getConfigBool(Flags.RESIZABLE_ARRAYS));
+      equations := {};
+      for i in slice.indices loop
+        (selected, _) := Equation.singleSlice(eqPtr, i, sizes, ComponentRef.EMPTY(),
+          UnorderedMap.new<Expression>(ComponentRef.hash, ComponentRef.isEqual), funcMap);
+        equations := selected :: equations;
+      end for;
+    end if;
+  end genericAdjointEquations;
+
   function generateAdjointForComponent
     "Handle SLICED/RESIZABLE/GENERIC components that wrap for-equations.
      Extracts the body equations, differentiates them, wraps in a for-algorithm."
@@ -1460,7 +1512,8 @@ protected
   protected
     UnorderedMap<ComponentRef, AdjointTermList> fresh_adjoint_map;
     Differentiate.DifferentiationArguments diffArgs;
-    list<Statement> adjStmts;
+    list<Statement> adjStmts = {}, stmts;
+    list<Equation> equations;
     Pointer<Equation> eqPtr;
     list<Slice<VariablePointer>> adjVarSlices;
     ComponentRef adjVarCref;
@@ -1479,8 +1532,15 @@ protected
       collectAdjoints = true
     );
 
-    // differentiateEquationAdjoint handles FOR_EQUATION (wraps with reversed iterators)
-    (diffArgs, adjStmts) := Differentiate.differentiateEquationAdjoint(eq, diffArgs);
+    equations := match originalComp
+      case StrongComponent.GENERIC_COMPONENT() then genericAdjointEquations(originalComp.eqn, funcMap);
+      else {eq};
+    end match;
+    for selected in equations loop
+      (diffArgs, stmts) := Differentiate.differentiateEquationAdjoint(selected, diffArgs);
+      adjStmts := listAppend(listReverse(stmts), adjStmts);
+    end for;
+    adjStmts := listReverse(adjStmts);
 
     if not listEmpty(adjStmts) then
       eqPtr := Equation.makeAlgorithm(adjStmts, init);
@@ -1569,7 +1629,7 @@ protected
       for c in comps loop
         if not isSupportedAdjointStrongComponent(c) then
           Error.addMessage(Error.INTERNAL_ERROR, {
-            getInstanceName() + " only supports SINGLE_COMPONENT, MULTI_COMPONENT, SLICED_COMPONENT, RESIZABLE_COMPONENT and ALGEBRAIC_LOOP in symbolic adjoint jacobian generation!"
+            getInstanceName() + " does not support the strong component:\n" + StrongComponent.toString(c)
           });
           fail();
         end if;
