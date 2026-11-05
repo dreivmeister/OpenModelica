@@ -3672,7 +3672,7 @@ public
             denom2 := Expression.BINARY(exp2, powOp, Expression.REAL(2.0));
 
             // Build numerator = upstream .* f  with proper size classification
-            numUF := Expression.BINARY(current_grad, if Type.isArray(Expression.typeOf(exp1)) then Operator.makeScalarProduct(operator.ty) else Operator.fromClassification(
+            numUF := Expression.BINARY(current_grad, if Type.isArray(Expression.typeOf(exp1)) then Operator.makeScalarProduct(Type.REAL()) else Operator.fromClassification(
               (NFOperator.MathClassification.MULTIPLICATION, NFOperator.SizeClassification.SCALAR),
               Type.REAL()), exp1);
 

@@ -21,6 +21,7 @@ tornAdjointJacobian.mos \
 tornArrayAdjointShape.mos \
 arrayAdjointScalarRows.mos \
 arrayAdjointGradient.mos \
+arrayDivisionAdjoint.mos \
 genericAdjointSlice.mos \
 derSeedJacobian.mos \
 tupleAssignmentDerivative.mos \
