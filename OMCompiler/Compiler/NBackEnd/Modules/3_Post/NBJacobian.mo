@@ -56,6 +56,7 @@ protected
   import ComponentRef = NFComponentRef;
   import Algorithm = NFAlgorithm;
   import Expression = NFExpression;
+  import ExpandExp = NFExpandExp;
   import NFFunction.Function;
   import Statement = NFStatement;
   import Subscript = NFSubscript;
@@ -867,6 +868,57 @@ protected
     rhs := Expression.map(rhs, Expression.repairOperator);
   end buildAdjointRhs;
 
+  function buildAdjointMapRhs
+    "Combine element-keyed contributions with the corresponding elements of whole-array contributions."
+    input ComponentRef cref;
+    input UnorderedMap<ComponentRef, AdjointTermList> adjoint_map;
+    output Expression rhs;
+  protected
+    Type ty = ComponentRef.getSubscriptedType(cref, true);
+    ComponentRef base = ComponentRef.stripSubscriptsAll(cref);
+    list<Subscript> subs = ComponentRef.subscriptsAllFlat(cref);
+    list<Expression> terms, baseTerms;
+  algorithm
+    if Type.isArray(ty) then
+      rhs := Differentiate.makeShapedArray(ty, list(buildAdjointMapRhs(c, adjoint_map)
+        for c in listReverse(ComponentRef.scalarizeAll(cref, false))));
+    else
+      terms := UnorderedMap.getOrDefault(cref, adjoint_map, {});
+      if not listEmpty(subs) then
+        baseTerms := UnorderedMap.getOrDefault(base, adjoint_map, {});
+        for term in baseTerms loop
+          terms := Equation.scalarizeElement(term, subs) :: terms;
+        end for;
+      end if;
+      rhs := buildAdjointRhs(cref, terms);
+    end if;
+  end buildAdjointMapRhs;
+
+  function adjointIterationCrefs
+    "Scalar iteration variables in slice order, with row-major indexing inside full arrays."
+    input list<Slice<VariablePointer>> slices;
+    output list<ComponentRef> crefs = {};
+  protected
+    list<ComponentRef> elements;
+  algorithm
+    for slice in slices loop
+      elements := listReverse(ComponentRef.scalarizeAll(BVariable.getVarName(Slice.getT(slice)), true));
+      if not listEmpty(slice.indices) then
+        elements := list(listGet(elements, i + 1) for i in slice.indices);
+      end if;
+      crefs := listAppend(listReverse(elements), crefs);
+    end for;
+    crefs := listReverse(crefs);
+  end adjointIterationCrefs;
+
+  function expandAdjointArray
+    input output Expression exp;
+  algorithm
+    if Type.isArray(Expression.typeOf(exp)) then
+      (exp, _) := ExpandExp.expand(exp, backend = true);
+    end if;
+  end expandAdjointArray;
+
   // Helper: run reverse-mode on a residual expression with a given seed (current_grad),
   // accumulating into the provided adjoint_map. Returns updated DifferentiationArguments.
   function accumulateAdjointForResidual
@@ -1078,6 +1130,7 @@ protected
         // ALGEBRAIC_LOOP locals
         Tearing tearing;
         list<VariablePointer> itVarPtrs;
+        list<ComponentRef> itVarCrefs;
         list<Expression> residuals;
         array<StrongComponent> innerEquations;
         list<VariablePointer> innerVarPtrs;
@@ -1094,7 +1147,6 @@ protected
         UnorderedMap<ComponentRef, AdjointTermList> loop_product_adjoint_map;
         list<Pointer<Variable>> seedPtrListX;
         list<Pointer<Equation>> linResEqnPtrs;
-        AdjointTermList terms_j, terms_x;
         Expression lhs_j, rhs_j, rhs_x;
         Pointer<Equation> resid_j;
         Option<ComponentRef> o_ySeedCref, o_pDerX;
@@ -1120,7 +1172,10 @@ protected
       case StrongComponent.ALGEBRAIC_LOOP(strict = tearing) algorithm
         // Collect iteration vars and residual equations and turn into residual expressions
         itVarPtrs := Tearing.getIterationVars(tearing);
-        residuals := list(Equation.getResidualExp(Pointer.access(e)) for e in Tearing.getResidualEqns(tearing));
+        itVarCrefs := adjointIterationCrefs(tearing.iteration_vars);
+        residuals := list(SimplifyExp.simplifyDump(Expression.map(
+          Equation.getResidualExp(Pointer.access(Slice.getT(e))), expandAdjointArray), true, getInstanceName())
+          for e in List.flatten(list(Tearing.scalarSlices(s) for s in tearing.residual_eqns)));
         innerEquations := Tearing.getInnerEquations(tearing);
         innerVarPtrs := List.flatten(list(StrongComponent.getVariables(c) for c in innerEquations));
         diff_map_inner := populateDiffMap(innerVarPtrs, diff_map);
@@ -1198,7 +1253,7 @@ protected
           for entry in UnorderedMap.toList(diff_map_union) loop
             (baseX, pDerX) := entry;
             newC := UnorderedMap.getOrFail(baseX, diff_map_local);
-            rhs_x := buildAdjointRhs(newC, UnorderedMap.getOrDefault(newC, loop_product_adjoint_map, {}));
+            rhs_x := buildAdjointMapRhs(newC, loop_product_adjoint_map);
             if UnorderedMap.contains(baseX, diff_map_inner) then
               rhs_x := buildAdjointRhs(newC, {rhs_x, Expression.negate(Expression.fromCref(pDerX))});
             end if;
@@ -1241,12 +1296,18 @@ protected
 
         // Build linear algebraic loop: sum_i(dr_i/dy_j * lambda_i) = y_bar_j
         linResEqnPtrs := {};
-        for vp in itVarPtrs loop
-          o_ySeedCref := UnorderedMap.get(BVariable.getVarName(vp), diff_map_y);
+        for itCref in itVarCrefs loop
+          o_ySeedCref := UnorderedMap.get(itCref, diff_map_y);
+          if isNone(o_ySeedCref) then
+            o_ySeedCref := UnorderedMap.get(ComponentRef.stripSubscriptsAll(itCref), diff_map_y);
+            if isSome(o_ySeedCref) then
+              o_ySeedCref := SOME(ComponentRef.copySubscripts(itCref,
+                ComponentRef.stripSubscriptsAll(Util.getOption(o_ySeedCref))));
+            end if;
+          end if;
           if isSome(o_ySeedCref) then
             ySeedCref := Util.getOption(o_ySeedCref);
-            terms_j := UnorderedMap.getOrDefault(ySeedCref, loop_product_adjoint_map, {});
-            lhs_j := buildAdjointRhs(ySeedCref, terms_j);
+            lhs_j := buildAdjointMapRhs(ySeedCref, loop_product_adjoint_map);
             rhs_j := Expression.fromCref(ySeedCref);
             resid_j := Equation.makeAssignment(lhs_j, rhs_j, idx, contextName,
               NBEquation.Iterator.EMPTY(), NBEquation.EquationAttributes.default(NBEquation.EquationKind.CONTINUOUS, false));
@@ -1269,9 +1330,8 @@ protected
           o_pDerX := UnorderedMap.get(baseX, diff_map_x);
           if isSome(o_pDerX) then
             pDerX := Util.getOption(o_pDerX);
-            terms_x := UnorderedMap.getOrDefault(pDerX, loop_product_adjoint_map, {});
-            if not listEmpty(terms_x) then
-              rhs_x := Expression.negate(buildAdjointRhs(pDerX, terms_x));
+            rhs_x := Expression.negate(buildAdjointMapRhs(pDerX, loop_product_adjoint_map));
+            if not Expression.isZero(rhs_x) then
               vty := ComponentRef.getSubscriptedType(pDerX, true);
               if Expression.containsCref(rhs_x, pDerX) then
                 accRhs := rhs_x;

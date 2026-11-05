@@ -1,6 +1,7 @@
 // name: tornArrayAdjointShape
 // keywords: NewBackend, differentiation, jacobian, adjoint, tearing, arrays
 // status: correct
+// teardown_command: rm -f tornArrayAdjointShape_*_jac.log tornArrayAdjointShape_check.log
 
 loadString("
 model NBTornArrayAdjointShape
@@ -25,6 +26,20 @@ end NBTornArrayAdjointShape;
 setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional --tearingMethod=guruTearing"); getErrorString();
 buildModel(NBTornArrayAdjointShape, stopTime=0.01); getErrorString();
 
+echo(false);
+ok := true;
+for method in {"coloredSymbolical", "coloredSymbolicalAdjoint", "bicoloredSymbolical"} loop
+  result := simulate(NBTornArrayAdjointShape, stopTime=0.01,
+    simflags="-s=dassl -jacobian=" + method + " -lv=LOG_JAC", resimulateExecutable="NBTornArrayAdjointShape");
+  ok := ok and result.resultFile <> "" and regexBool(result.messages, "Using Jacobian method: " + method + "\\.");
+  writeFile("tornArrayAdjointShape_" + method + "_jac.log", result.messages);
+end for;
+echo(true);
+ok;
+getErrorString();
+system("awk '/J\\(row=/ { entries[FILENAME]++; if (tolower($0) ~ /= [-+]?(nan|inf)/) bad=1 } /Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n[FILENAME]++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { for (i=1; i<ARGC; i++) if (!n[ARGV[i]] || !entries[ARGV[i]]) bad=1; print (bad ? \"false\" : \"true\") }' tornArrayAdjointShape_*_jac.log", "tornArrayAdjointShape_check.log");
+regexBool(readFile("tornArrayAdjointShape_check.log"), "^true");
+
 // Result:
 // true
 // ""
@@ -32,4 +47,9 @@ buildModel(NBTornArrayAdjointShape, stopTime=0.01); getErrorString();
 // ""
 // {"NBTornArrayAdjointShape", "NBTornArrayAdjointShape_init.xml"}
 // ""
+// true
+// true
+// ""
+// 0
+// true
 // endResult

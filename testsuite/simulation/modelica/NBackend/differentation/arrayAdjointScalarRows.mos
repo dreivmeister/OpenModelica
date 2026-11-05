@@ -1,0 +1,64 @@
+// name: arrayAdjointScalarRows
+// keywords: NewBackend, differentiation, jacobian, adjoint, tearing, arrays
+// status: correct
+// teardown_command: rm -f arrayAdjointScalarRows_*_jac.log arrayAdjointScalarRows_check.log
+
+loadString("
+model NBArrayAdjointScalarRows
+  parameter Boolean scalarResiduals=true;
+  Real x[2](start={1,2}, each fixed=true);
+  Real y[2](each start=0) annotation(__OpenModelica_tearingSelect=TearingSelect.always);
+  Real z[2](each start=1) annotation(__OpenModelica_tearingSelect=TearingSelect.never);
+equation
+  for i in 1:2 loop
+    z[i]=y[i]^2+x[i];
+  end for;
+  if scalarResiduals then
+    y[1]+0.2*z[1]+0.1*z[2]=1;
+    y[2]+0.3*z[1]+0.4*z[2]=2;
+  else
+    y+{{0.2,0.1},{0.3,0.4}}*z={1,2};
+  end if;
+  der(x[1])=-x[1]+y[1]+2*z[2];
+  der(x[2])=-2*x[2]+3*y[2]+z[1];
+end NBArrayAdjointScalarRows;
+"); getErrorString();
+
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional --tearingMethod=guruTearing"); getErrorString();
+buildModel(NBArrayAdjointScalarRows, stopTime=0.01, fileNamePrefix="arrayAdjointScalar"); getErrorString();
+setParameterValue(NBArrayAdjointScalarRows, scalarResiduals, false); getErrorString();
+buildModel(NBArrayAdjointScalarRows, stopTime=0.01, fileNamePrefix="arrayAdjointVector"); getErrorString();
+
+echo(false);
+ok := true;
+for prefix in {"arrayAdjointScalar", "arrayAdjointVector"} loop
+  for method in {"coloredSymbolical", "coloredSymbolicalAdjoint", "bicoloredSymbolical"} loop
+    result := simulate(NBArrayAdjointScalarRows, stopTime=0.01,
+      simflags="-s=dassl -jacobian=" + method + " -lv=LOG_JAC", resimulateExecutable=prefix);
+    ok := ok and result.resultFile <> "" and regexBool(result.messages, "Using Jacobian method: " + method + "\\.");
+    writeFile("arrayAdjointScalarRows_" + prefix + "_" + method + "_jac.log", result.messages);
+  end for;
+end for;
+echo(true);
+ok;
+getErrorString();
+system("awk '/J\\(row=/ { entries[FILENAME]++; if (tolower($0) ~ /= [-+]?(nan|inf)/) bad=1 } /Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n[FILENAME]++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { for (i=1; i<ARGC; i++) if (!n[ARGV[i]] || !entries[ARGV[i]]) bad=1; print (bad ? \"false\" : \"true\") }' arrayAdjointScalarRows_*_jac.log", "arrayAdjointScalarRows_check.log");
+regexBool(readFile("arrayAdjointScalarRows_check.log"), "^true");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"arrayAdjointScalar", "arrayAdjointScalar_init.xml"}
+// ""
+// true
+// ""
+// {"arrayAdjointVector", "arrayAdjointVector_init.xml"}
+// ""
+// true
+// true
+// ""
+// 0
+// true
+// endResult
