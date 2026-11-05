@@ -1809,7 +1809,14 @@ public
           end for;
 
           // differentiate type arguments and append to original ones
-          (arguments, diffArguments) := List.mapFold(arguments, differentiateExpression, diffArguments);
+          if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map)
+              and Type.isReal(Expression.typeOf(exp))
+              and List.any(arguments, recordFunctionArgument) then
+            diffArguments := differentiateRecordCallAdjoint(call, der_func, arguments, diffArguments);
+            (arguments, diffArguments) := List.mapFold(arguments, differentiateExpressionNoCollect, diffArguments);
+          else
+            (arguments, diffArguments) := List.mapFold(arguments, differentiateExpression, diffArguments);
+          end if;
           if diffArguments.diffType <> DifferentiationType.FUNCTION and not skippedVarying and List.all(arguments, isZeroDerivative)
              and not Type.isTuple(Expression.typeOf(exp)) and not Type.isComplex(Type.arrayElementType(Expression.typeOf(exp)))
              and (not Type.isArray(Expression.typeOf(exp)) or Type.hasKnownSize(Expression.typeOf(exp))) then
@@ -1838,6 +1845,85 @@ public
       print("Differentiate-ExpCall-result: " + Expression.toString(exp) + "\n");
     end if;
   end differentiateCall;
+
+  function recordFunctionArgument
+    input Expression arg;
+    output Boolean isRecord = Type.isRecord(Type.arrayElementType(Expression.typeOf(arg)));
+  end recordFunctionArgument;
+
+  function functionAdjointDirections
+    "Pair each real input leaf with a unit direction of the whole argument's type."
+    input Expression arg;
+    output list<tuple<Expression, Expression>> directions = {};
+  protected
+    Type ty = Expression.typeOf(arg);
+    Expression leaf, seed, element;
+    list<Expression> zeros, fields;
+    list<tuple<Expression, Expression>> children;
+    InstNode node;
+    Integer i = 1;
+  algorithm
+    if Type.isArray(ty) then
+      zeros := list(makeZero(Type.unliftArray(ty)) for j in 1:Dimension.size(listHead(Type.arrayDims(ty))));
+      for zero in zeros loop
+        element := Expression.applySubscripts({Subscript.INDEX(Expression.INTEGER(i))}, arg, true);
+        children := functionAdjointDirections(element);
+        for child in children loop
+          (leaf, seed) := child;
+          fields := List.set(zeros, i, seed);
+          directions := (leaf, Expression.makeArray(ty, listArray(fields))) :: directions;
+        end for;
+        i := i + 1;
+      end for;
+    elseif Type.isRecord(ty) then
+      node := Type.complexNode(ty);
+      zeros := list(makeZero(InstNode.getType(comp)) for comp in Class.getComponents(InstNode.getClass(node)));
+      for comp in Class.getComponents(InstNode.getClass(node)) loop
+        element := Expression.recordElement(InstNode.name(comp), arg);
+        children := functionAdjointDirections(element);
+        for child in children loop
+          (leaf, seed) := child;
+          fields := List.set(zeros, i, seed);
+          directions := (leaf, Expression.makeRecord(InstNode.fullPath(node), ty, fields)) :: directions;
+        end for;
+        i := i + 1;
+      end for;
+    elseif Type.isReal(ty) then
+      directions := {(arg, makeOne(ty))};
+    end if;
+    directions := listReverse(directions);
+  end functionAdjointDirections;
+
+  function differentiateRecordCallAdjoint
+    "Evaluate the existing directional derivative on input basis vectors to form the pullback."
+    input Call call;
+    input Function der_func;
+    input list<Expression> arguments;
+    input output DifferentiationArguments diffArguments;
+  protected
+    Expression upstream = diffArguments.current_grad;
+    Expression leaf, seed, directional, unused;
+    list<Expression> zeros = list(makeZero(Expression.typeOf(arg)) for arg in arguments);
+    list<Expression> seeds;
+    list<tuple<Expression, Expression>> directions;
+    Integer i = 1;
+  algorithm
+    for arg in arguments loop
+      directions := functionAdjointDirections(arg);
+      for direction in directions loop
+        (leaf, seed) := direction;
+        if BackendUtil.containsContinuousVar(leaf) then
+          seeds := List.set(zeros, i, seed);
+          directional := Expression.CALL(Call.makeTypedCall(der_func, listAppend(Call.arguments(call), seeds),
+            Call.variability(call), Call.purity(call)));
+          diffArguments.current_grad := Expression.BINARY(upstream, Operator.makeMul(Type.REAL()), directional);
+          (unused, diffArguments) := differentiateExpression(leaf, diffArguments);
+        end if;
+      end for;
+      i := i + 1;
+    end for;
+    diffArguments.current_grad := upstream;
+  end differentiateRecordCallAdjoint;
 
   function differentiateReduction
     "This function differentiates reduction expressions with respect to a given variable.
