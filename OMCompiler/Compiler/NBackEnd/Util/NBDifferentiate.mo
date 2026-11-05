@@ -890,7 +890,22 @@ public
 
       // [a, b, c, ...]' = [a', b', c', ...]
       case Expression.ARRAY() algorithm
-        (arr, diffArguments) := Array.mapFold(exp.elements, differentiateExpression, diffArguments);
+        if isReverse then
+          current_grad := diffArguments.current_grad;
+          elem2 := Expression.repairOperator(current_grad);
+          new_elements := {};
+          for i in 1:arrayLength(exp.elements) loop
+            // Scalar upstream gradients are broadcast, e.g. by sum.
+            diffArguments.current_grad := if Type.isArray(Expression.typeOf(elem2)) then Expression.applySubscripts(
+              {Subscript.INDEX(Expression.INTEGER(i))}, elem2, true) else elem2;
+            (elem1, diffArguments) := differentiateExpression(exp.elements[i], diffArguments);
+            new_elements := elem1 :: new_elements;
+          end for;
+          arr := listArray(listReverse(new_elements));
+          diffArguments.current_grad := current_grad;
+        else
+          (arr, diffArguments) := Array.mapFold(exp.elements, differentiateExpression, diffArguments);
+        end if;
         exp.elements := arr;
       then (exp, diffArguments);
 

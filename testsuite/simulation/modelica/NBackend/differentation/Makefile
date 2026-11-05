@@ -20,6 +20,7 @@ tornNLSJacobianRows.mos \
 tornAdjointJacobian.mos \
 tornArrayAdjointShape.mos \
 arrayAdjointScalarRows.mos \
+arrayAdjointGradient.mos \
 genericAdjointSlice.mos \
 derSeedJacobian.mos \
 tupleAssignmentDerivative.mos \
