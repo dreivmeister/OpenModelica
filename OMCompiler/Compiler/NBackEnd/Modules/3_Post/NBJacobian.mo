@@ -845,7 +845,7 @@ protected
     Operator addOp;
   algorithm
     // Retrieve variable type
-    vty := ComponentRef.getComponentType(lhsCref);
+    vty := ComponentRef.getSubscriptedType(lhsCref, true);
 
     if listEmpty(terms) then
       rhs := Expression.makeZero(vty);
@@ -1160,7 +1160,7 @@ protected
           for entry in UnorderedMap.toList(diff_map_union) loop
             (baseX, pDerX) := entry;
             (lhsVarPtr, newC) := BVariable.makeAuxVar(NBVariable.TEMPORARY_STR, Pointer.access(idx) + 1,
-              ComponentRef.getComponentType(pDerX), false);
+              ComponentRef.getSubscriptedType(pDerX, true), false);
             Pointer.update(idx, Pointer.access(idx) + 1);
             (newC, lhsVarPtr) := BVariable.makePDerVar(newC, contextName, isTmp = true);
             newTmpVars := lhsVarPtr :: newTmpVars;
@@ -1272,7 +1272,7 @@ protected
             terms_x := UnorderedMap.getOrDefault(pDerX, loop_product_adjoint_map, {});
             if not listEmpty(terms_x) then
               rhs_x := Expression.negate(buildAdjointRhs(pDerX, terms_x));
-              vty := ComponentRef.getComponentType(pDerX);
+              vty := ComponentRef.getSubscriptedType(pDerX, true);
               if Expression.containsCref(rhs_x, pDerX) then
                 accRhs := rhs_x;
               else

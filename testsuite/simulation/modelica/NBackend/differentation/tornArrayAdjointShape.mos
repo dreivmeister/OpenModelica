@@ -1,0 +1,35 @@
+// name: tornArrayAdjointShape
+// keywords: NewBackend, differentiation, jacobian, adjoint, tearing, arrays
+// status: correct
+
+loadString("
+model NBTornArrayAdjointShape
+  model Cell
+    Real x(start=1, fixed=true);
+    Real y(start=0) annotation(__OpenModelica_tearingSelect = TearingSelect.always);
+    Real z(start=1) annotation(__OpenModelica_tearingSelect = TearingSelect.never);
+    Real w(start=2) annotation(__OpenModelica_tearingSelect = TearingSelect.never);
+    Real v(start=3) annotation(__OpenModelica_tearingSelect = TearingSelect.never);
+  equation
+    z = x + 2*y;
+    w = z*z + x;
+    v = w - z*x;
+    y + v + x*y = 3;
+    der(x) = y + 2*z + 3*w + v - 0.1*x;
+  end Cell;
+  Cell cell[2];
+end NBTornArrayAdjointShape;
+"); getErrorString();
+
+// Local adjoint temporaries must retain the dimensions from cell's array prefix.
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional --tearingMethod=guruTearing"); getErrorString();
+buildModel(NBTornArrayAdjointShape, stopTime=0.01); getErrorString();
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"NBTornArrayAdjointShape", "NBTornArrayAdjointShape_init.xml"}
+// ""
+// endResult

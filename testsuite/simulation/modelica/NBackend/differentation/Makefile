@@ -18,6 +18,7 @@ ArrayLinearSystem.mos \
 numericJacobianRows.mos \
 tornNLSJacobianRows.mos \
 tornAdjointJacobian.mos \
+tornArrayAdjointShape.mos \
 genericAdjointSlice.mos \
 derSeedJacobian.mos \
 tupleAssignmentDerivative.mos \
