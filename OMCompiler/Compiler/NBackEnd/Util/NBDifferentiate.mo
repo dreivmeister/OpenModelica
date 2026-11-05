@@ -56,6 +56,8 @@ public
   import ComponentRef = NFComponentRef;
   import Dimension = NFDimension;
   import Expression = NFExpression;
+  import ExpandExp = NFExpandExp;
+  import ExpressionIterator = NFExpressionIterator;
   import InstContext = NFInstContext;
   import NFInstNode.{InstNode, CachedData};
   import NFFunction.{Function, Slot};
@@ -1724,7 +1726,12 @@ public
 
       // for array constructors only differentiate the argument
       case ret as Expression.CALL(call = call as Call.TYPED_ARRAY_CONSTRUCTOR()) algorithm
-        (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map) then
+          diffArguments := differentiateIteratorBodyAdjoint(call.exp, listReverse(call.iters), true, diffArguments);
+          (arg, diffArguments) := differentiateExpressionNoCollect(call.exp, diffArguments);
+        else
+          (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        end if;
         call.exp := arg;
         ret.call := call;
       then (ret, diffArguments);
@@ -1938,7 +1945,12 @@ public
         Expression arg;
 
       case Expression.CALL(call = call as Call.TYPED_REDUCTION()) guard(name == "sum") algorithm
-        (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map) then
+          diffArguments := differentiateIteratorBodyAdjoint(call.exp, listReverse(call.iters), false, diffArguments);
+          (arg, diffArguments) := differentiateExpressionNoCollect(call.exp, diffArguments);
+        else
+          (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        end if;
         call.exp := arg;
         exp.call := call;
       then exp;
@@ -1950,6 +1962,44 @@ public
       then fail();
     end match;
   end differentiateReduction;
+
+  function differentiateIteratorBodyAdjoint
+    "Instantiate bound iterators before collecting contributions into the outer adjoint map."
+    input Expression body;
+    input list<tuple<InstNode, Expression>> iterators;
+    input Boolean arrayConstructor;
+    input output DifferentiationArguments diffArguments;
+  protected
+    InstNode node;
+    Expression range, value, instantiated, unused;
+    Expression upstream = diffArguments.current_grad;
+    Expression gradient = if arrayConstructor then Expression.repairOperator(upstream) else upstream;
+    list<tuple<InstNode, Expression>> rest;
+    ExpressionIterator rangeIterator;
+    Integer index = 1;
+    Boolean expanded;
+  algorithm
+    if listEmpty(iterators) then
+      (unused, diffArguments) := differentiateExpression(SimplifyExp.simplify(body), diffArguments);
+    else
+      (node, range) :: rest := iterators;
+      (range, expanded) := ExpandExp.expand(range, backend = true);
+      if not expanded then
+        Error.addMessage(Error.INTERNAL_ERROR, {getInstanceName() + " cannot expand iterator range " + Expression.toString(range)});
+        fail();
+      end if;
+      rangeIterator := ExpressionIterator.fromExp(range);
+      while ExpressionIterator.hasNext(rangeIterator) loop
+        (rangeIterator, value) := ExpressionIterator.next(rangeIterator);
+        instantiated := Expression.replaceIterator(body, node, value);
+        diffArguments.current_grad := if arrayConstructor and Type.isArray(Expression.typeOf(gradient)) then
+          Expression.applySubscripts({Subscript.INDEX(Expression.INTEGER(index))}, gradient, true) else upstream;
+        diffArguments := differentiateIteratorBodyAdjoint(instantiated, rest, arrayConstructor, diffArguments);
+        index := index + 1;
+      end while;
+    end if;
+    diffArguments.current_grad := upstream;
+  end differentiateIteratorBodyAdjoint;
 
   function differentiateBuiltinCall
     "This function differentiates built-in call expressions with respect to a given variable.
