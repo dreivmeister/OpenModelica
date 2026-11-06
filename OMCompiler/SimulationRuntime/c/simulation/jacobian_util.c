@@ -218,12 +218,11 @@ void evalJacobianRow(DATA* data, threadData_t *threadData,
             jac[col * nRowsJ + row] = jacobian->resultVars[col];
           }
         }
-        /* de-activate seed variable for the corresponding color (row) */
-        jacobian->seedVars[row] = 0.0;
       }
     }
 
-    /* Row evaluators accumulate adjoints; reset between colors. */
+    /* Adjoint equations can accumulate into inactive seeds as well. */
+    memset(jacobian->seedVars, 0, nRowsJ * sizeof(modelica_real));
     memset(jacobian->resultVars, 0, nColsJ * sizeof(modelica_real));
     memset(jacobian->tmpVars, 0, jacobian->sizeTmpVars * sizeof(modelica_real));
   }
@@ -467,6 +466,7 @@ void evalJacobianBidirectional(DATA* data, threadData_t *threadData,
   }
 
   /* Row phase (adjoint mode, CSR + row coloring) */
+  memset(adj->seedVars, 0, (size_t)nRows * sizeof(modelica_real));
   for (color = 0; color < (int)adjsp->maxColors; color++) {
     for (row = 0; row < nRows; row++)
       if ((int)adjsp->colorCols[row] - 1 == color)
@@ -485,12 +485,11 @@ void evalJacobianBidirectional(DATA* data, threadData_t *threadData,
               jac[adj->csrToCscMap[nz]] = adj->resultVars[column];
           }
         }
-        adj->seedVars[row] = 0.0;
       }
     }
-    /* Reset adjoint result vars to zero after reading to prevent accumulation across colors */
+    /* Adjoint equations can accumulate into inactive seeds as well. */
+    memset(adj->seedVars, 0, (size_t)nRows * sizeof(modelica_real));
     memset(adj->resultVars, 0, (size_t)nCols * sizeof(modelica_real));
-    // also for tmp vars
     memset(adj->tmpVars, 0, (size_t)adj->sizeTmpVars * sizeof(modelica_real));
   }
 }
