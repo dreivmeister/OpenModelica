@@ -395,8 +395,9 @@ void printParameters(DATA *data, int stream)
 void printSparseStructure(SPARSE_PATTERN *sparsePattern, int sizeRows, int sizeCols, int stream, const char* name)
 {
   /* Variables */
-  unsigned int row, col, i, j;
+  unsigned int row, i;
   char *buffer;
+  SPARSE_PATTERN *rows;
 
   if (!OMC_ACTIVE_STREAM(stream))
   {
@@ -410,34 +411,31 @@ void printSparseStructure(SPARSE_PATTERN *sparsePattern, int sizeRows, int sizeC
     return;
   }
 
-  buffer = (char*)omc_alloc_interface.malloc(sizeof(char)* 2*sizeCols + 4);
+  rows = cscToCsr(sparsePattern, sizeRows, sizeCols);
+  if (rows == NULL) {
+    warningStreamPrint(stream, 0, "Could not convert sparse structure of \"%s\" to rows.", name);
+    return;
+  }
+  buffer = (char*)malloc((size_t)2*sizeCols + 1);
+  assertStreamPrint(NULL, buffer != NULL, "Out of memory");
 
   infoStreamPrint(stream, 1, "Sparse structure of %s [size: %ux%u]", name, sizeRows, sizeCols);
   infoStreamPrint(stream, 0, "%u non-zero elements", sparsePattern->nnz);
 
-  infoStreamPrint(stream, 1, "Transposed sparse structure (rows: states)");
-  i=0;
+  infoStreamPrint(stream, 1, "Sparse structure (rows: equations, columns: variables)");
   for(row=0; row < sizeRows; row++)
   {
-    j=0;
-    for(col=0; i < sparsePattern->leadindex[row+1]; col++)
-    {
-      if(sparsePattern->index[i] == col)
-      {
-        buffer[j++] = '*';
-        ++i;
-      }
-      else
-      {
-        buffer[j++] = ' ';
-      }
-      buffer[j++] = ' ';
+    memset(buffer, ' ', 2*sizeCols);
+    for(i = rows->leadindex[row]; i < rows->leadindex[row+1]; i++) {
+      buffer[2*rows->index[i]] = '*';
     }
-    buffer[j] = '\0';
+    buffer[2*sizeCols] = '\0';
     infoStreamPrint(stream, 0, "%s", buffer);
   }
   messageClose(stream);
   messageClose(stream);
+  free(buffer);
+  freeSparsePattern(rows);
 }
 
 /**

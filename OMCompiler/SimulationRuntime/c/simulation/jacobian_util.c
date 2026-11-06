@@ -1267,7 +1267,12 @@ JACOBIAN* initSymbolicOdeJacobian(DATA* data, threadData_t* threadData, JACOBIAN
   if (jacobian->availability == JACOBIAN_AVAILABLE || jacobian->availability == JACOBIAN_ONLY_SPARSITY) {
     infoStreamPrint(OMC_LOG_SIMULATION, 1, "Initialized Jacobian:");
     infoStreamPrint(OMC_LOG_SIMULATION, 0, "columns: %zu rows: %zu", jacobian->sizeCols, jacobian->sizeRows);
-    infoStreamPrint(OMC_LOG_SIMULATION, 0, "NNZ:  %u colors: %u", jacobian->sparsePattern->nnz, jacobian->sparsePattern->maxColors);
+    if (*jacobianMethod == BICOLOREDSYMJAC) {
+      infoStreamPrint(OMC_LOG_SIMULATION, 0, "forward Jacobian: %u colors: %u", jacobian->sparsePattern->nnz, jacobian->sparsePattern->maxColors);
+      infoStreamPrint(OMC_LOG_SIMULATION, 0, "adjoint Jacobian: %u colors: %u", jacobian->adjointJacobian->sparsePattern->nnz, jacobian->adjointJacobian->sparsePattern->maxColors);
+    } else {
+      infoStreamPrint(OMC_LOG_SIMULATION, 0, "NNZ: %u colors: %u", jacobian->sparsePattern->nnz, jacobian->sparsePattern->maxColors);
+    }
     messageClose(OMC_LOG_SIMULATION);
   }
 
