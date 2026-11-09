@@ -411,7 +411,7 @@ void printSparseStructure(SPARSE_PATTERN *sparsePattern, int sizeRows, int sizeC
     return;
   }
 
-  rows = cscToCsr(sparsePattern, sizeRows, sizeCols);
+  rows = cscToCsr(sparsePattern, sizeRows);
   if (rows == NULL) {
     warningStreamPrint(stream, 0, "Could not convert sparse structure of \"%s\" to rows.", name);
     return;
@@ -1579,7 +1579,7 @@ void initializeDataStruc(DATA *data, threadData_t *threadData)
 
   /* buffer for analytical jacobians */
   data->simulationInfo->analyticJacobians = (JACOBIAN*) omc_alloc_interface.malloc_uncollectable(data->modelData->nJacobians*sizeof(JACOBIAN));
-  /* zero out so the runtime can detect which Jacobian slots were never initialized */
+  /* zero out, so that `availability == JACOBIAN_UNKNOWN` marks an uninitialized Jacobian */
   memset(data->simulationInfo->analyticJacobians, 0, data->modelData->nJacobians*sizeof(JACOBIAN));
   data->simulationInfo->odeJacobian = NULL;
 

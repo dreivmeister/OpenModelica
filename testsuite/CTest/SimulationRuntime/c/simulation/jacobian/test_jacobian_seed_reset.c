@@ -7,11 +7,11 @@ static int evalRow(DATA *data, threadData_t *threadData, JACOBIAN *jac, JACOBIAN
   (void)data;
   (void)threadData;
   (void)parent;
-  jac->seedVars[2] += 2.0 * jac->seedVars[0];
-  jac->resultVars[0] += jac->seedVars[0] + 3.0 * jac->seedVars[1] + 5.0 * jac->seedVars[2];
-  jac->resultVars[1] += 4.0 * jac->seedVars[1] + 6.0 * jac->seedVars[2];
-  jac->resultVars[2] += 2.0 * jac->seedVars[0] + 7.0 * jac->seedVars[2];
-  jac->resultVars[3] += 2.0 * jac->seedVars[0] + jac->seedVars[1];
+  jac->seedVarsAdj[2] += 2.0 * jac->seedVarsAdj[0];
+  jac->resultVarsAdj[0] += jac->seedVarsAdj[0] + 3.0 * jac->seedVarsAdj[1] + 5.0 * jac->seedVarsAdj[2];
+  jac->resultVarsAdj[1] += 4.0 * jac->seedVarsAdj[1] + 6.0 * jac->seedVarsAdj[2];
+  jac->resultVarsAdj[2] += 2.0 * jac->seedVarsAdj[0] + 7.0 * jac->seedVarsAdj[2];
+  jac->resultVarsAdj[3] += 2.0 * jac->seedVarsAdj[0] + jac->seedVarsAdj[1];
   return 0;
 }
 
@@ -43,7 +43,7 @@ static int testJacobian(modelica_boolean bidirectional, modelica_boolean dense)
   unsigned int rowLead[] = {0, 4, 8, 12}, rowIndex[] = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}, rowColors[] = {1, 2, 3};
   unsigned int colLead[] = {0, 3, 6, 9, 12}, colIndex[] = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2}, colColors[] = {1, 2, 3, 4};
   unsigned int map[] = {0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11};
-  unsigned char rowMask[] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1}, colMask[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+  unsigned char recoverMask[] = {1, 3, 3, 2, 0, 2, 2, 2, 0, 2, 2, 2};
   SPARSE_PATTERN rows = {12, rowLead, rowIndex, rowColors, 3, 3};
   SPARSE_PATTERN cols = {12, colLead, colIndex, colColors, 4, 4};
   modelica_real rowSeeds[] = {17.0, 19.0, 23.0}, rowResults[] = {0.0, 0.0, 0.0, 0.0}, rowTmp[] = {0.0};
@@ -54,16 +54,15 @@ static int testJacobian(modelica_boolean bidirectional, modelica_boolean dense)
   JACOBIAN adj = {0}, fwd = {0};
   int run;
 
-  adj.sizeCols = 3;
-  adj.sizeRows = 4;
-  adj.sizeTmpVars = 1;
-  adj.seedVars = rowSeeds;
-  adj.resultVars = rowResults;
-  adj.tmpVars = rowTmp;
-  adj.sparsePattern = &rows;
-  adj.evalColumn = evalRow;
-  adj.isRowEval = 1;
-  adj.recoverMask = rowMask;
+  adj.sizeCols = 4;
+  adj.sizeRows = 3;
+  adj.sizeTmpVarsAdj = 1;
+  adj.seedVarsAdj = rowSeeds;
+  adj.resultVarsAdj = rowResults;
+  adj.tmpVarsAdj = rowTmp;
+  adj.sparsePatternT = &rows;
+  adj.sparsePattern = &cols;
+  adj.evalRow = evalRow;
   adj.csrToCscMap = map;
 
   fwd.sizeCols = 4;
@@ -74,9 +73,14 @@ static int testJacobian(modelica_boolean bidirectional, modelica_boolean dense)
   fwd.tmpVars = colTmp;
   fwd.sparsePattern = &cols;
   fwd.evalColumn = evalColumn;
-  fwd.recoverMask = colMask;
-  fwd.isBidirectional = 1;
-  fwd.adjointJacobian = &adj;
+  fwd.sizeTmpVarsAdj = 1;
+  fwd.seedVarsAdj = rowSeeds;
+  fwd.resultVarsAdj = rowResults;
+  fwd.tmpVarsAdj = rowTmp;
+  fwd.sparsePatternT = &rows;
+  fwd.evalRow = evalRow;
+  fwd.recoverMask = recoverMask;
+  fwd.csrToCscMap = map;
 
   for (run = 0; run < 2; run++) {
     if (bidirectional) {

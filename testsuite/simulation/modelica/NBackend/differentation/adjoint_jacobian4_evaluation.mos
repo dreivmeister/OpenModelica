@@ -31,12 +31,17 @@ end AdjointJacobian4Evaluation;
 
 setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
 buildModel(AdjointJacobian4Evaluation, stopTime=0.01); getErrorString();
+echo(false);
+jacCode := readFile("AdjointJacobian4Evaluation_12jac.c");
+echo(true);
+regexBool(jacCode, "parentJacobian->tmpVarsAdj\\[[0-9]+\\].*\\$pDER_ODE_JAC_ADJ");
+not regexBool(jacCode, "parentJacobian->tmpVars\\[[0-9]+\\].*\\$pDER_ODE_JAC_ADJ");
 
 // LOG_JAC compares every analytical DASSL Jacobian with an uncolored numerical Jacobian.
 echo(false);
 fwdLow := simulate(AdjointJacobian4Evaluation, stopTime=0.01, simflags="-s=dassl -jacobian=coloredSymbolical -lv=LOG_JAC -override=v0=1", resimulateExecutable="AdjointJacobian4Evaluation");
 fwdHigh := simulate(AdjointJacobian4Evaluation, stopTime=0.01, simflags="-s=dassl -jacobian=coloredSymbolical -lv=LOG_JAC -override=v0=2", resimulateExecutable="AdjointJacobian4Evaluation");
-adjLow := simulate(AdjointJacobian4Evaluation, stopTime=0.01, simflags="-s=dassl -jacobian=coloredSymbolicalAdjoint -lv=LOG_JAC -override=v0=1", resimulateExecutable="AdjointJacobian4Evaluation");
+adjLow := simulate(AdjointJacobian4Evaluation, stopTime=0.01, simflags="-s=dassl -jacobian=coloredSymbolicalAdjoint -lv=LOG_JAC,LOG_SOLVER -override=v0=1", resimulateExecutable="AdjointJacobian4Evaluation");
 adjHigh := simulate(AdjointJacobian4Evaluation, stopTime=0.01, simflags="-s=dassl -jacobian=coloredSymbolicalAdjoint -lv=LOG_JAC -override=v0=2", resimulateExecutable="AdjointJacobian4Evaluation");
 fwdLowMessages := fwdLow.messages;
 fwdHighMessages := fwdHigh.messages;
@@ -58,6 +63,7 @@ regexBool(fwdLowMessages, "Using Jacobian method: coloredSymbolical\\.");
 regexBool(fwdHighMessages, "Using Jacobian method: coloredSymbolical\\.");
 regexBool(adjLowMessages, "Using Jacobian method: coloredSymbolicalAdjoint\\.");
 regexBool(adjHighMessages, "Using Jacobian method: coloredSymbolicalAdjoint\\.");
+not regexBool(adjLowMessages, "Could not convert sparse structure");
 // Counts lines containing "J(row=", the printed Jacobian entries,
 // and marks the check as failed if an entry contains nan or inf.
 // Finds each Max absolute difference: line, extracts the number,
@@ -78,7 +84,11 @@ regexBool(readFile("adjoint_jacobian4_check.log"), "^true");
 // ""
 // true
 // true
+// true
+// true
+// true
 // ""
+// true
 // true
 // true
 // true
