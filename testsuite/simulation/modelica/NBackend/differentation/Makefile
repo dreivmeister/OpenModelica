@@ -23,6 +23,7 @@ arrayAdjointScalarRows.mos \
 arrayAdjointGradient.mos \
 arrayDivisionAdjoint.mos \
 genericAdjointSlice.mos \
+symbolicJacobianEntries.mos \
 derSeedJacobian.mos \
 tupleAssignmentDerivative.mos \
 functionInputDerivative.mos \
