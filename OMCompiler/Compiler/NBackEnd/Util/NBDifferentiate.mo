@@ -4051,7 +4051,7 @@ public
           local
             Operator mOp;
             list<Expression> rA;
-          case Expression.MULTARY(operator = mOp, arguments = rA)
+          case Expression.MULTARY(operator = mOp, arguments = rA, inv_arguments = {})
             guard Operator.getMathClassification(mOp) == NFOperator.MathClassification.MULTIPLICATION
           then rA;
           else {restProd};

@@ -22,6 +22,7 @@ tornArrayAdjointShape.mos \
 arrayAdjointScalarRows.mos \
 arrayAdjointGradient.mos \
 arrayDivisionAdjoint.mos \
+adjointNestedDivision.mos \
 genericAdjointSlice.mos \
 symbolicJacobianEntries.mos \
 derSeedJacobian.mos \
