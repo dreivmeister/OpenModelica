@@ -1817,9 +1817,8 @@ public
 
           // differentiate type arguments and append to original ones
           if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map)
-              and Type.isReal(Expression.typeOf(exp))
-              and List.any(arguments, recordFunctionArgument) then
-            diffArguments := differentiateRecordCallAdjoint(call, der_func, arguments, diffArguments);
+              and Type.isReal(Expression.typeOf(exp)) then
+            diffArguments := differentiateCallAdjoint(call, der_func, arguments, diffArguments);
             (arguments, diffArguments) := List.mapFold(arguments, differentiateExpressionNoCollect, diffArguments);
           else
             (arguments, diffArguments) := List.mapFold(arguments, differentiateExpression, diffArguments);
@@ -1852,11 +1851,6 @@ public
       print("Differentiate-ExpCall-result: " + Expression.toString(exp) + "\n");
     end if;
   end differentiateCall;
-
-  function recordFunctionArgument
-    input Expression arg;
-    output Boolean isRecord = Type.isRecord(Type.arrayElementType(Expression.typeOf(arg)));
-  end recordFunctionArgument;
 
   function functionAdjointDirections
     "Pair each real input leaf with a unit direction of the whole argument's type."
@@ -1901,7 +1895,7 @@ public
     directions := listReverse(directions);
   end functionAdjointDirections;
 
-  function differentiateRecordCallAdjoint
+  function differentiateCallAdjoint
     "Evaluate the existing directional derivative on input basis vectors to form the pullback."
     input Call call;
     input Function der_func;
@@ -1930,7 +1924,7 @@ public
       i := i + 1;
     end for;
     diffArguments.current_grad := upstream;
-  end differentiateRecordCallAdjoint;
+  end differentiateCallAdjoint;
 
   function differentiateReduction
     "This function differentiates reduction expressions with respect to a given variable.
