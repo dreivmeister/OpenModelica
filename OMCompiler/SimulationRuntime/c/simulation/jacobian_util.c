@@ -295,12 +295,11 @@ void evalJacobianRow(DATA* data, threadData_t *threadData,
             jac[col * nRows + row] = jacobian->resultVarsAdj[col];
           }
         }
-        /* de-activate seed variable for the corresponding color (row) */
-        jacobian->seedVarsAdj[row] = 0.0;
       }
     }
 
-    /* Row evaluators accumulate adjoints; reset between colors. */
+    /* Adjoint equations can accumulate into inactive seeds as well. */
+    memset(jacobian->seedVarsAdj, 0, nRows * sizeof(modelica_real));
     memset(jacobian->resultVarsAdj, 0, nCols * sizeof(modelica_real));
     memset(jacobian->tmpVarsAdj, 0, jacobian->sizeTmpVarsAdj * sizeof(modelica_real));
   }
@@ -718,6 +717,624 @@ void jvp(DATA* data, threadData_t *threadData,
     errorStreamPrint(OMC_LOG_STDOUT, 0, "cannot perform jvp without column-evaluation\n");
     return;
   }
+
+  /* Ensure seeds are zeroed before use */
+  memset(jacobian->seedVars, 0, nCols * sizeof(modelica_real));
+
+  /* Evaluate constant equations (if any) */
+  if (jacobian->constColEqns) {
+    jacobian->constColEqns(data, threadData, jacobian, parentJacobian);
+  }
+
+  /* Set all seeds */
+  for (unsigned int col = 0; col < nCols; col++) {
+    jacobian->seedVars[col] = seed[col];
+  }
+
+  /* Evaluate J * s into resultVars */
+  jacobian->evalColumn(data, threadData, jacobian, parentJacobian);
+
+  /* Accumulate results into out */
+  for (unsigned int row = 0; row < nRows; row++) {
+    out[row] += jacobian->resultVars[row];
+  }
+}
+
+
+/**
+ * @brief Compute Vector-Jacobian product y = J^T * s.
+ *
+ * @param data            Runtime data struct.
+ * @param threadData      Thread data for error handling.
+ * @param jacobian        Jacobian object (must have evalColumn and sparsePattern set).
+ * @param parentJacobian  Parent Jacobian (if nested), can be NULL.
+ * @param seed            Input seed vector s, length = jacobian->sizeRows.
+ * @param out             Output vector y, length = jacobian->sizeCols.
+ * @param zero_out        If true, zero-initialize out before accumulation.
+ */
+void vjp(DATA* data, threadData_t *threadData,
+         JACOBIAN* jacobian, JACOBIAN* parentJacobian,
+         const modelica_real* seed, modelica_real* out,
+         modelica_boolean zero_out)
+{
+  if (!jacobian->evalRow) {
+    /* Error: vjp called on column-evaluation Jacobian */
+    errorStreamPrint(OMC_LOG_STDOUT, 0, "cannot perform vjp without row-evaluation\n");
+    return;
+  }
+  const unsigned int nCols = jacobian->sizeCols;
+  const unsigned int nRows = jacobian->sizeRows;
+
+  /* Optional: zero output before accumulation */
+  if (zero_out) {
+    memset(out, 0, nCols * sizeof(modelica_real));
+  }
+
+  /* Ensure seeds are zeroed before use */
+  memset(jacobian->seedVarsAdj, 0, nRows * sizeof(modelica_real));
+
+  /* Evaluate constant equations (if any) */
+  if (jacobian->constRowEqns) {
+    jacobian->constRowEqns(data, threadData, jacobian, parentJacobian);
+  }
+
+  /* Set all seeds */
+  for (unsigned int row = 0; row < nRows; row++) {
+      jacobian->seedVarsAdj[row] = seed[row];
+  }
+
+  /* Evaluate J * s into resultVars */
+  // this is actually evalRow
+  jacobian->evalRow(data, threadData, jacobian, parentJacobian);
+
+  /* Accumulate results into out */
+  for (unsigned int col = 0; col < nCols; col++) {
+    out[col] += jacobian->resultVarsAdj[col];
+  }
+}
+
+/**
+ * @brief Allocate memory for sparsity pattern.
+ *
+ * @param n_leadIndex         Number of rows or columns of Matrix.
+ *                            Depending on compression type CSR (-->rows) or CSC (-->columns).
+ * @param nnz                 Number of non-zero elements in Matrix.
+ * @param maxColors           Maximum number of colors of Matrix.
+ * @return SPARSE_PATTERN*    Pointer to allocated sparsity pattern of Matrix.
+ */
+SPARSE_PATTERN* allocSparsePattern(unsigned int n_leadIndex, unsigned int nnz, unsigned int maxColors)
+{
+  SPARSE_PATTERN* sparsePattern = (SPARSE_PATTERN*) malloc(sizeof(SPARSE_PATTERN));
+  sparsePattern->nnz = nnz;
+  sparsePattern->leadindex = (unsigned int*) malloc((n_leadIndex+1)*sizeof(unsigned int));
+  sparsePattern->index = (unsigned int*) malloc(nnz*sizeof(unsigned int));
+  sparsePattern->colorCols = (unsigned int*) malloc(n_leadIndex*sizeof(unsigned int));
+  sparsePattern->maxColors = maxColors;
+  sparsePattern->sizeCols = n_leadIndex;
+
+  return sparsePattern;
+}
+
+
+/**
+ * @brief Transpose a compressed sparse pattern.
+ *
+ * Works in both directions, since CSC of A is CSR of A^T:
+ *   - CSC -> CSR: transposeSparsePattern(csc, nRows)
+ *   - CSR -> CSC: transposeSparsePattern(csr, nCols)
+ *
+ * Input (A):
+ *   - Ap = in->leadindex (size in->sizeCols+1), lead pointers
+ *   - Ai = in->index     (size nnz),       secondary indices in [0, nLeadOut)
+ *
+ * Output (B):
+ *   - Bp = out->leadindex (size nLeadOut+1)
+ *   - Bj = out->index     (size nnz), sorted ascending within each lead slot
+ *
+ * @param in        Input pattern.
+ * @param nLeadOut  Number of lead slots of the result (== range of in->index). For CSC its nRows, for CSR its nCols
+ * The input lead dimension is stored in in->sizeCols (columns for CSC, rows for CSR).
+ * @return SPARSE_PATTERN*  Transposed pattern without coloring, or NULL on error.
+ *
+ * Complexity: O(nnz + in->sizeCols + nLeadOut)
+ */
+SPARSE_PATTERN* transposeSparsePattern(const SPARSE_PATTERN* in,
+                                       unsigned int nLeadOut)
+{
+  if (!in) return NULL;
+
+  const unsigned int nnz = in->nnz;
+
+  /* Allocate result pattern: leadindex size = nLeadOut+1, index size = nnz */
+  SPARSE_PATTERN* out = allocSparsePattern(nLeadOut, nnz, /*maxColors*/ 0);
+  if (!out) return NULL;
+
+  /* Aliases for conciseness */
+  const unsigned int* Ap = in->leadindex;
+  const unsigned int* Ai = in->index;
+  unsigned int* Bp = out->leadindex;
+  unsigned int* Bj = out->index;
+
+  /* 1) Count nnz per output lead slot */
+  memset(Bp, 0, (nLeadOut+1) * sizeof(unsigned int));
+  for (unsigned int k = 0; k < nnz; k++) {
+    if (Ai[k] >= nLeadOut) {
+      /* Out of bounds. Clean up and abort. */
+      freeSparsePattern(out);
+      return NULL;
+    }
+  }
+
+  /* 3) Fill result indices using running heads in Bp.
+   *    Iterating the input lead slots in ascending order yields ascending
+   *    secondary indices in the result, which KLU and printSparseStructure require. */
+  for (unsigned int lead = 0; lead < in->sizeCols; lead++) {
+    const unsigned int start = Ap[lead];
+    const unsigned int stop  = Ap[lead + 1];
+    if (stop < start || stop > nnz) {
+      /* Corrupt pointers. Clean up and abort. */
+      freeSparsePattern(out);
+      return NULL;
+    }
+    for (unsigned int jj = start; jj < stop; jj++) {
+      const unsigned int dest = Bp[Ai[jj]]; /* next free slot */
+      Bj[dest] = lead;
+      Bp[Ai[jj]]++; /* advance head */
+    }
+  }
+
+  /* 4) Restore Bp to lead pointers by shifting heads back */
+  {
+    unsigned int last = 0;
+    for (unsigned int r = 0; r <= nLeadOut; r++) {
+      const unsigned int tmp = Bp[r];
+      Bp[r] = last;
+      last = tmp;
+    }
+  }
+
+  /* We don't have a coloring for the transposed pattern; keep defaults. */
+  out->maxColors = 0;
+  memset(out->colorCols, 0, nLeadOut * sizeof(unsigned int));
+
+  return out;
+}
+
+/**
+ * @brief Convert a CSC-format sparsity pattern to CSR-format.
+ *
+ * @param csc     Pattern with column pointers and row indices.
+ * @param nRows   Number of rows of the matrix.
+ * @return SPARSE_PATTERN*   CSR pattern with row pointers and column indices.
+ */
+SPARSE_PATTERN* cscToCsr(const SPARSE_PATTERN* csc, unsigned int nRows)
+{
+  return transposeSparsePattern(csc, nRows);
+}
+
+/**
+ * @brief Append one (column, row) entry to a pair buffer.
+ *
+ * @param pairs   Buffer, zero initialized before the first call.
+ * @param col     Column index.
+ * @param row     Row index.
+ */
+void addSparsePair(SPARSE_PAIRS* pairs, unsigned int col, unsigned int row)
+{
+  if (pairs->size == pairs->capacity) {
+    pairs->capacity = pairs->capacity ? 2 * pairs->capacity : 64;
+    pairs->cols = (unsigned int*) realloc(pairs->cols, pairs->capacity * sizeof(unsigned int));
+    pairs->rows = (unsigned int*) realloc(pairs->rows, pairs->capacity * sizeof(unsigned int));
+    assertStreamPrint(NULL, pairs->cols && pairs->rows, "addSparsePair: out of memory");
+  }
+  pairs->cols[pairs->size] = col;
+  pairs->rows[pairs->size] = row;
+  pairs->size++;
+}
+
+/**
+ * @brief Build a CSC pattern from (column, row) entries and free the entries.
+ *
+ * Row indices keep the order in which they were added to their column.
+ *
+ * @param pairs   Entries, all columns < nCols. Empty afterwards.
+ * @param nCols   Number of columns.
+ * @return SPARSE_PATTERN*   CSC pattern without coloring.
+ */
+SPARSE_PATTERN* sparsePatternFromPairs(SPARSE_PAIRS* pairs, unsigned int nCols)
+{
+  size_t i;
+  unsigned int col;
+  SPARSE_PATTERN* sp = allocSparsePattern(nCols, (unsigned int) pairs->size, 0);
+  unsigned int* next = (unsigned int*) calloc(nCols + 1, sizeof(unsigned int));
+
+  for (i = 0; i < pairs->size; i++) {
+    next[pairs->cols[i] + 1]++;
+  }
+  for (col = 0; col < nCols; col++) {
+    next[col + 1] += next[col];
+  }
+  memcpy(sp->leadindex, next, (nCols + 1) * sizeof(unsigned int));
+  for (i = 0; i < pairs->size; i++) {
+    sp->index[next[pairs->cols[i]]++] = pairs->rows[i];
+  }
+
+  free(next);
+  free(pairs->cols);
+  free(pairs->rows);
+  memset(pairs, 0, sizeof(SPARSE_PAIRS));
+  return sp;
+}
+
+/**
+ * @brief Get the column oriented (CSC of J) sparsity pattern of a Jacobian.
+ *
+ * Forward Jacobians already store their pattern in CSC. Row evaluated (adjoint)
+ * Jacobians store CSR of J; their CSC pattern is built only if missing. The
+ * CSR->CSC nonzero mapping is cached separately, including when resizable adjoint
+ * initialization already supplied the CSC pattern, so that
+ * evalJacobian() can emit sparse values directly in the CSC order expected by the
+ * solvers (KLU / SUNDIALS / GBODE).
+ *
+ * @param jac   Jacobian with an initialized sparsity pattern.
+ * @return SPARSE_PATTERN*   Column oriented pattern (not owned by the caller).
+ */
+SPARSE_PATTERN* getJacobianCscPattern(JACOBIAN* jac)
+{
+  if (jac == NULL) {
+    return NULL;
+  }
+  if (!jac->sparsePattern && jac->sparsePatternT) {
+    jac->sparsePattern = transposeSparsePattern(jac->sparsePatternT, jac->sizeCols);
+  }
+  if (!jac->sparsePattern) {
+    return NULL;
+  }
+
+  /* Bidirectional initialization builds its own recovery map. Only standalone
+   * row evaluation needs one here. */
+  if (jac->evalRow && !jac->evalColumn && !jac->csrToCscMap) {
+    const SPARSE_PATTERN* csr = jac->sparsePatternT;
+    const SPARSE_PATTERN* csc = jac->sparsePattern;
+    if (!csr || csr->sizeCols != jac->sizeRows || csc->sizeCols != jac->sizeCols || csr->nnz != csc->nnz) return NULL;
+
+    unsigned int* map = (unsigned int*) malloc((csr->nnz ? csr->nnz : 1) * sizeof(unsigned int));
+    unsigned int* next = (unsigned int*) malloc((csc->sizeCols ? csc->sizeCols : 1) * sizeof(unsigned int));
+    if (!map || !next) {
+      free(map);
+      free(next);
+      return NULL;
+    }
+    memcpy(next, csc->leadindex, csc->sizeCols * sizeof(unsigned int));
+    for (unsigned int row = 0; row < csr->sizeCols; row++) {
+      for (unsigned int nz = csr->leadindex[row]; nz < csr->leadindex[row + 1]; nz++) {
+        unsigned int col = csr->index[nz];
+        if (col >= csc->sizeCols || next[col] >= csc->leadindex[col + 1] || csc->index[next[col]] != row) {
+          free(map);
+          free(next);
+          return NULL;
+        }
+        map[nz] = next[col]++;
+      }
+    }
+    free(next);
+    jac->csrToCscMap = map;
+  }
+  return jac->sparsePattern;
+}
+
+
+/**
+ * @brief Free sparsity pattern
+ *
+ * @param spp   Pointer to sparsity pattern
+ */
+void freeSparsePattern(SPARSE_PATTERN *spp)
+{
+  if (spp) {
+    free(spp->index);
+    free(spp->colorCols);
+    free(spp->leadindex);
+    free(spp);
+  }
+}
+
+static int compareUnsigned(const void* a, const void* b)
+{
+  const unsigned int x = *(const unsigned int*) a, y = *(const unsigned int*) b;
+  return (x > y) - (x < y);
+}
+
+/**
+ * @brief Sorts the rows of every column and removes duplicates in place.
+ *
+ * Runtime built patterns can contain the same entry twice, e.g. an array seed
+ * over a whole dimension and one of its elements in the same row.
+ */
+static void sortUniqueSparsePattern(SPARSE_PATTERN* sp, unsigned int nCols)
+{
+  unsigned int col, nz, start, end, out = 0;
+  for (col = 0; col < nCols; col++) {
+    start = sp->leadindex[col];
+    end = sp->leadindex[col + 1];
+    qsort(sp->index + start, end - start, sizeof(unsigned int), compareUnsigned);
+    sp->leadindex[col] = out;
+    for (nz = start; nz < end; nz++) {
+      if (nz == start || sp->index[nz] != sp->index[nz - 1]) {
+        sp->index[out++] = sp->index[nz];
+      }
+    }
+  }
+  sp->leadindex[nCols] = out;
+  sp->nnz = out;
+}
+
+/**
+ * @brief Distance-two star bicoloring of a sparsity pattern for bidirectional
+ *        (forward + adjoint) Jacobian evaluation.
+ *
+ * Jointly colors columns and rows of the SAME underlying sparsity pattern
+ * using ColPack's star bicoloring, so that -- together with the recover
+ * masks built in initBidirectionalRecovery() -- every nonzero is guaranteed
+ * to be recoverable from either the forward (column) or the adjoint (row)
+ * evaluation, typically with fewer total colors than coloring both
+ * directions independently.
+ *
+ * Unlike computeColumnColoring()/computeRowColoring(), this has no naive
+ * fallback when ColPack is unavailable: independently coloring each side
+ * (e.g. by calling computeColumnColoring() and computeRowColoring()
+ * separately) does not guarantee every nonzero is recoverable from either
+ * direction, so it would silently produce an incomplete/wrong Jacobian
+ * rather than merely a slower one. Callers must treat FALSE as "bidirectional
+ * evaluation unavailable" and fall back to a single-direction Jacobian
+ * instead -- which is exactly what initSymbolicOdeJacobian() already does
+ * when the bidirectional path can't be set up.
+ *
+ * @param fwdSp   Forward CSC pattern (leadindex, index, colorCols already
+ *                allocated); receives the column coloring on success.
+ * @param rowSp   Adjoint CSR pattern (leadindex, index, colorCols already
+ *                allocated) of the same matrix; receives the row coloring
+ *                on success.
+ * @param nRows   Number of rows of the Jacobian.
+ * @param nCols   Number of columns of the Jacobian.
+ * @return modelica_boolean  TRUE if a star bicoloring was computed (fwdSp and
+ *                           rowSp updated), FALSE if ColPack is unavailable or
+ *                           the algorithm failed (fwdSp and rowSp untouched).
+ */
+static int computeStarBicoloring(SPARSE_PATTERN* fwdSp, SPARSE_PATTERN* rowSp, unsigned int nRows, unsigned int nCols)
+{
+  if (!fwdSp || !fwdSp->colorCols || !rowSp || !rowSp->colorCols) return 1;
+
+  if (nRows == 0 || nCols == 0) {
+    fwdSp->maxColors = 0;
+    rowSp->maxColors = 0;
+    return 1;
+  }
+
+
+#if defined(OMC_HAVE_COLPACK)
+  /* rowSp is already CSR (leadindex over rows, index = column indices),
+   * exactly what computeColPackStarBicoloring expects as rowPtr/colIdx. */
+  if (computeColPackStarBicoloring(
+          nRows, nCols, rowSp->leadindex, rowSp->index,
+          rowSp->colorCols, &rowSp->maxColors,
+          fwdSp->colorCols, &fwdSp->maxColors) == 0) {
+    return 1;
+  }
+#endif
+
+  return 0;
+}
+
+
+/**
+ * @brief Initialize bidirectional recovery masks for star bicoloring.
+ *
+ * For each nonzero in forward (CSC) and adjoint (CSR) patterns, determines
+ * whether the entry is recoverable from the respective direction.
+ * Also computes CSR-to-CSC index mapping for sparse output.
+ *
+ * Must be called after both jacobians are fully initialized (patterns + colors)
+ * and linked.
+ *
+ * @param jacobian    Jacobian with CSC pattern + column coloring.
+ * @param threadData  Thread data for error reporting.
+ * @return int  0 on success, 1 on failure (e.g., star bicoloring failed).
+ */
+static int initBidirectionalRecovery(JACOBIAN* jacobian, threadData_t *threadData)
+{
+  SPARSE_PATTERN* fwdsp = jacobian->sparsePattern;
+  SPARSE_PATTERN* adjsp = jacobian->sparsePatternT;
+  unsigned int nCols = jacobian->sizeCols;
+  unsigned int nRows = jacobian->sizeRows;
+  const unsigned int nnz = fwdsp->nnz;
+  unsigned int j, i, nz, k, j2, i2;
+
+  sortUniqueSparsePattern(fwdsp, nCols);
+  sortUniqueSparsePattern(adjsp, nRows);
+
+  if(computeStarBicoloring(fwdsp, adjsp, nRows, nCols) == 1) {
+    // handle failure, e.g., print a warning or return
+    errorStreamPrint(OMC_LOG_STDOUT, 0, "Failed to compute star bicoloring for bidirectional Jacobian recovery.\n");
+    return 1;
+  }
+
+  // FIXME why do we need two recoverMasks here? Can we merge them (values 0b00,0b01,0b10,0b11)?
+  jacobian->recoverMask = (unsigned char*) calloc(nnz, sizeof(unsigned char));
+  jacobian->csrToCscMap = (unsigned int*) calloc(nnz, sizeof(unsigned int));
+
+  /* Forward recoverMask: entry (i,j) is column-recoverable if j is the ONLY
+   * column with its column color among all columns having a nonzero in row i. */
+  // iterate over all columns
+  for (j = 0; j < nCols; j++) {
+    unsigned int cj = fwdsp->colorCols[j];
+    // iterate over nonzeros (rows with nonzero) in this column via forward CSC pattern
+    for (nz = fwdsp->leadindex[j]; nz < fwdsp->leadindex[j+1]; nz++) {
+      i = fwdsp->index[nz]; // row index of current nonzero
+      int unique = 1; // assume current column is unique for this nonzero until we find otherwise
+      // check all other columns with nonzero in the same row i via adjoint CSR pattern
+      for (k = adjsp->leadindex[i]; k < adjsp->leadindex[i+1]; k++) {
+        j2 = adjsp->index[k]; // column index of nonzero in same row
+        // check its a different column and has the same color, if so current column is not unique for this nonzero
+        if (j2 != j && fwdsp->colorCols[j2] == cj) {
+          unique = 0;
+          break;
+        }
+      }
+      // mark as unique (column-recoverable) or not
+      // if unique, this nonzero can be recovered from forward evaluation when column j is seeded, otherwise it cannot and must be recovered from adjoint evaluation
+      // if not unique, it gives a wrong value when recovered from forward evaluation and thus can not be written into result vector
+      jacobian->recoverMask[nz] = (unsigned char)unique;
+    }
+  }
+
+  /* Adjoint recoverMask: entry (i,j) is row-recoverable if i is the ONLY
+   * row with its row color among all rows having a nonzero in column j. */
+  // same logic as forward, but now iterate over rows and check uniqueness of row color among rows with nonzero in same column via forward pattern
+  for (i = 0; i < nRows; i++) {
+    unsigned int ri = adjsp->colorCols[i];
+    for (nz = adjsp->leadindex[i]; nz < adjsp->leadindex[i+1]; nz++) {
+      j = adjsp->index[nz];
+      int unique = 1;
+      for (k = fwdsp->leadindex[j]; k < fwdsp->leadindex[j+1]; k++) {
+        i2 = fwdsp->index[k];
+        if (i2 != i && adjsp->colorCols[i2] == ri) {
+          unique = 0;
+          break;
+        }
+      }
+      jacobian->recoverMask[nz] |= (unsigned char)unique << 1;
+    }
+  }
+
+  /* CSR-to-CSC mapping: for each adjoint CSR position (nonzero), find forward CSC position */
+  // iterate over all rows
+  for (i = 0; i < nRows; i++) {
+    // iterate over all nonzeros in this row via adjoint CSR pattern
+    for (nz = adjsp->leadindex[i]; nz < adjsp->leadindex[i+1]; nz++) {
+      j = adjsp->index[nz]; // get column index of current nonzero
+      jacobian->csrToCscMap[nz] = 0;
+      // iterate over all nonzeros in this column via forward CSC pattern, so the nonzero rows
+      for (k = fwdsp->leadindex[j]; k < fwdsp->leadindex[j+1]; k++) {
+        // if row index matches, we found the same nonzero in forward pattern
+        // and can record its position k for later indexing into forward result vector when recovering this nonzero from adjoint evaluation
+        if (fwdsp->index[k] == i) {
+          jacobian->csrToCscMap[nz] = k;
+          break;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * @brief Evaluate Jacobian using bidirectional (star bicoloring) approach.
+ *
+ * Uses both forward (column) and adjoint (row) evaluations to recover all
+ * nonzero entries with fewer total colors than unidirectional coloring.
+ *
+ * Dense output: column-major jac[col * nRows + row].
+ * Sparse output: CSC-indexed jac[nz] matching forward sparse pattern.
+ *
+ * @param data            Runtime data struct.
+ * @param threadData      Thread data for error handling.
+ * @param jacobian        Jacobian.
+ * @param parentJacobian  Parent Jacobian for nested use (can be NULL).
+ * @param jac             Output buffer.
+ * @param isDense         TRUE for dense, FALSE for sparse CSC.
+ */
+void evalJacobianBidirectional(DATA* data, threadData_t *threadData,
+                               JACOBIAN* jacobian, JACOBIAN* parentJacobian,
+                               modelica_real* jac, modelica_boolean isDense)
+{
+  const SPARSE_PATTERN* sp = jacobian->sparsePattern;
+  const SPARSE_PATTERN* spT = jacobian->sparsePatternT;
+  const int nRows = (int)jacobian->sizeRows;
+  const int nCols = (int)jacobian->sizeCols;
+  int color, column, row, nz, j;
+
+  if (jacobian->constColEqns) jacobian->constColEqns(data, threadData, jacobian, parentJacobian);
+  if (jacobian->constRowEqns) jacobian->constRowEqns(data, threadData, jacobian, parentJacobian);
+
+  if (isDense) {
+    memset(jac, 0, (size_t)nRows * (size_t)nCols * sizeof(modelica_real));
+  }
+
+  /* Column phase (forward mode, CSC + column coloring) */
+  for (color = 0; color < (int)sp->maxColors; color++) {
+    for (column = 0; column < nCols; column++)
+      if ((int)sp->colorCols[column] - 1 == color)
+        jacobian->seedVars[column] = 1.0;
+
+    jacobian->evalColumn(data, threadData, jacobian, parentJacobian);
+
+    for (column = 0; column < nCols; column++) {
+      if ((int)sp->colorCols[column] - 1 == color) {
+        for (nz = (int)sp->leadindex[column]; nz < (int)sp->leadindex[column + 1]; nz++) {
+          if (jacobian->recoverMask[nz] & 0x01) { // check if forward-recoverable
+            row = (int)sp->index[nz];
+            if (isDense)
+              jac[column * nRows + row] = jacobian->resultVars[row];
+            else
+              jac[nz] = jacobian->resultVars[row];
+          }
+        }
+        jacobian->seedVars[column] = 0.0;
+      }
+    }
+  }
+
+  /* Row phase (adjoint mode, CSR + row coloring) */
+  memset(jacobian->seedVarsAdj, 0, (size_t)nRows * sizeof(modelica_real));
+  for (color = 0; color < (int)spT->maxColors; color++) {
+    for (row = 0; row < nRows; row++)
+      if ((int)spT->colorCols[row] - 1 == color)
+        jacobian->seedVarsAdj[row] = 1.0;
+
+    jacobian->evalRow(data, threadData, jacobian, parentJacobian);
+
+    for (row = 0; row < nRows; row++) {
+      if ((int)spT->colorCols[row] - 1 == color) {
+        for (nz = (int)spT->leadindex[row]; nz < (int)spT->leadindex[row + 1]; nz++) {
+          if (jacobian->recoverMask[nz] & 0x02) { // check if adjoint-recoverable
+            column = (int)spT->index[nz];
+            if (isDense)
+              jac[column * nRows + row] = jacobian->resultVarsAdj[column];
+            else
+              jac[jacobian->csrToCscMap[nz]] = jacobian->resultVarsAdj[column];
+          }
+        }
+      }
+    }
+    /* Adjoint equations can accumulate into inactive seeds as well. */
+    memset(jacobian->seedVarsAdj, 0, (size_t)nRows * sizeof(modelica_real));
+    memset(jacobian->resultVarsAdj, 0, (size_t)nCols * sizeof(modelica_real));
+    memset(jacobian->tmpVarsAdj, 0, (size_t)jacobian->sizeTmpVarsAdj * sizeof(modelica_real));
+  }
+}
+
+/**
+ * @brief Compute Jacobian-Vector product y = J * s.
+ *
+ * @param data            Runtime data struct.
+ * @param threadData      Thread data for error handling.
+ * @param jacobian        Jacobian object (must have evalColumn and sparsePattern set).
+ * @param parentJacobian  Parent Jacobian (if nested), can be NULL.
+ * @param seed            Input seed vector s, length = jacobian->sizeCols.
+ * @param out             Output vector y, length = jacobian->sizeRows.
+ * @param zero_out        If true, zero-initialize out before accumulation.
+ */
+void jvp(DATA* data, threadData_t *threadData,
+         JACOBIAN* jacobian, JACOBIAN* parentJacobian,
+         const modelica_real* seed, modelica_real* out,
+         modelica_boolean zero_out)
+{
+  if (!jacobian->evalColumn) {
+    /* Error: jvp called on row-evaluation Jacobian */
+    errorStreamPrint(OMC_LOG_STDOUT, 0, "cannot perform jvp without column-evaluation\n");
+    return;
+  }
   const unsigned int nCols = jacobian->sizeCols;
   const unsigned int nRows = jacobian->sizeRows;
 
@@ -933,60 +1550,6 @@ SPARSE_PATTERN* cscToCsr(const SPARSE_PATTERN* csc, unsigned int nRows)
 }
 
 /**
- * @brief Append one (column, row) entry to a pair buffer.
- *
- * @param pairs   Buffer, zero initialized before the first call.
- * @param col     Column index.
- * @param row     Row index.
- */
-void addSparsePair(SPARSE_PAIRS* pairs, unsigned int col, unsigned int row)
-{
-  if (pairs->size == pairs->capacity) {
-    pairs->capacity = pairs->capacity ? 2 * pairs->capacity : 64;
-    pairs->cols = (unsigned int*) realloc(pairs->cols, pairs->capacity * sizeof(unsigned int));
-    pairs->rows = (unsigned int*) realloc(pairs->rows, pairs->capacity * sizeof(unsigned int));
-    assertStreamPrint(NULL, pairs->cols && pairs->rows, "addSparsePair: out of memory");
-  }
-  pairs->cols[pairs->size] = col;
-  pairs->rows[pairs->size] = row;
-  pairs->size++;
-}
-
-/**
- * @brief Build a CSC pattern from (column, row) entries and free the entries.
- *
- * Row indices keep the order in which they were added to their column.
- *
- * @param pairs   Entries, all columns < nCols. Empty afterwards.
- * @param nCols   Number of columns.
- * @return SPARSE_PATTERN*   CSC pattern without coloring.
- */
-SPARSE_PATTERN* sparsePatternFromPairs(SPARSE_PAIRS* pairs, unsigned int nCols)
-{
-  size_t i;
-  unsigned int col;
-  SPARSE_PATTERN* sp = allocSparsePattern(nCols, (unsigned int) pairs->size, 0);
-  unsigned int* next = (unsigned int*) calloc(nCols + 1, sizeof(unsigned int));
-
-  for (i = 0; i < pairs->size; i++) {
-    next[pairs->cols[i] + 1]++;
-  }
-  for (col = 0; col < nCols; col++) {
-    next[col + 1] += next[col];
-  }
-  memcpy(sp->leadindex, next, (nCols + 1) * sizeof(unsigned int));
-  for (i = 0; i < pairs->size; i++) {
-    sp->index[next[pairs->cols[i]]++] = pairs->rows[i];
-  }
-
-  free(next);
-  free(pairs->cols);
-  free(pairs->rows);
-  memset(pairs, 0, sizeof(SPARSE_PAIRS));
-  return sp;
-}
-
-/**
  * @brief Get the column oriented (CSC of J) sparsity pattern of a Jacobian.
  *
  * Forward Jacobians already store their pattern in CSC. Row evaluated (adjoint)
@@ -1059,35 +1622,6 @@ void freeSparsePattern(SPARSE_PATTERN *spp)
   }
 }
 
-static int compareUnsigned(const void* a, const void* b)
-{
-  const unsigned int x = *(const unsigned int*) a, y = *(const unsigned int*) b;
-  return (x > y) - (x < y);
-}
-
-/**
- * @brief Sorts the rows of every column and removes duplicates in place.
- *
- * Runtime built patterns can contain the same entry twice, e.g. an array seed
- * over a whole dimension and one of its elements in the same row.
- */
-static void sortUniqueSparsePattern(SPARSE_PATTERN* sp, unsigned int nCols)
-{
-  unsigned int col, nz, start, end, out = 0;
-  for (col = 0; col < nCols; col++) {
-    start = sp->leadindex[col];
-    end = sp->leadindex[col + 1];
-    qsort(sp->index + start, end - start, sizeof(unsigned int), compareUnsigned);
-    sp->leadindex[col] = out;
-    for (nz = start; nz < end; nz++) {
-      if (nz == start || sp->index[nz] != sp->index[nz - 1]) {
-        sp->index[out++] = sp->index[nz];
-      }
-    }
-  }
-  sp->leadindex[nCols] = out;
-  sp->nnz = out;
-}
 
 /**
  * @brief Distance-1 column coloring of a CSC sparse pattern.

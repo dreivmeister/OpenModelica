@@ -1,0 +1,45 @@
+// name: adjointNestedDivision
+// keywords: NewBackend, differentiation, jacobian, adjoint, division
+// status: correct
+// teardown_command: rm -f adjointNestedDivision_jac.log adjointNestedDivision_check.log
+
+loadString("
+model AdjointNestedDivision
+  Real x(start=1, fixed=true);
+  Real y(start=1, fixed=true);
+  Real z(start=1, fixed=true);
+equation
+  der(x) = 0;
+  der(y) = 0;
+  der(z) = exp((1 / (1 + x) / (2 + x)) * y);
+end AdjointNestedDivision;
+"); getErrorString();
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(AdjointNestedDivision, stopTime=0.01); getErrorString();
+echo(false);
+result := simulate(AdjointNestedDivision, stopTime=0.01,
+  simflags="-s=dassl -jacobian=coloredSymbolicalAdjoint -lv=LOG_JAC",
+  resimulateExecutable="AdjointNestedDivision");
+messages := result.messages;
+writeFile("adjointNestedDivision_jac.log", messages);
+echo(true);
+result.resultFile <> "";
+regexBool(messages, "Using Jacobian method: coloredSymbolicalAdjoint\\.");
+system("awk '/Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { print (n && !bad ? \"true\" : \"false\") }' adjointNestedDivision_jac.log", "adjointNestedDivision_check.log");
+regexBool(readFile("adjointNestedDivision_check.log"), "^true");
+getErrorString();
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"AdjointNestedDivision", "AdjointNestedDivision_init.xml"}
+// ""
+// true
+// true
+// true
+// 0
+// true
+// ""
+// endResult

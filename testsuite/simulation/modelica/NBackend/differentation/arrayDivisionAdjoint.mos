@@ -1,0 +1,76 @@
+// name: arrayDivisionAdjoint
+// keywords: NewBackend, differentiation, jacobian, adjoint, division, arrays
+// status: correct
+// teardown_command: rm -f arrayDivisionAdjoint_*_jac.log arrayDivisionAdjoint_check.log
+
+loadString("
+package NBArrayDivisionAdjoint
+  model VectorCell
+    Real x[10](start={1,2,3,4,5,6,7,8,9,10},each fixed=true);
+    Real s;
+    Quotient quotient(a=x,b=s);
+  equation
+    s=2+sum(x);
+    for i in 1:10 loop
+      der(x[i])=-i*x[i]+0.1*i*quotient.q[i];
+    end for;
+  end VectorCell;
+  model Vector
+    VectorCell cell[2];
+  end Vector;
+  model SliceCell
+    Real x[20](each start=1,each fixed=true);
+    Real s;
+    Quotient quotient(a=x[20:-2:2],b=s);
+  equation
+    s=3+sum(x);
+    for i in 1:10 loop
+      der(x[2*i-1])=-i*x[2*i-1]+0.1*i*quotient.q[i];
+      der(x[2*i])=-(i+1)*x[2*i]+0.2*(11-i)*quotient.q[i];
+    end for;
+  end SliceCell;
+  model Slice
+    SliceCell cell[2];
+  end Slice;
+  model Quotient
+    Real a[10];
+    Real b;
+    Real q[10]=a/b;
+  end Quotient;
+end NBArrayDivisionAdjoint;
+"); getErrorString();
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(NBArrayDivisionAdjoint.Vector,stopTime=0.01,fileNamePrefix="arrayDivisionVector"); getErrorString();
+buildModel(NBArrayDivisionAdjoint.Slice,stopTime=0.01,fileNamePrefix="arrayDivisionSlice"); getErrorString();
+
+echo(false);
+ok := true;
+for prefix in {"arrayDivisionVector", "arrayDivisionSlice"} loop
+  for method in {"coloredSymbolical", "coloredSymbolicalAdjoint", "bicoloredSymbolical"} loop
+    result := simulate(NBArrayDivisionAdjoint.Vector,stopTime=0.01,
+      simflags="-s=dassl -jacobian=" + method + " -lv=LOG_JAC",resimulateExecutable=prefix);
+    ok := ok and result.resultFile <> "" and regexBool(result.messages,"Using Jacobian method: " + method + "\\.");
+    writeFile("arrayDivisionAdjoint_" + prefix + "_" + method + "_jac.log",result.messages);
+  end for;
+end for;
+echo(true);
+ok;
+getErrorString();
+system("awk '/J\\(row=/ { entries[FILENAME]++; if (tolower($0) ~ /= [-+]?(nan|inf)/) bad=1 } /Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n[FILENAME]++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { for (i=1; i<ARGC; i++) if (!n[ARGV[i]] || !entries[ARGV[i]]) bad=1; print (bad ? \"false\" : \"true\") }' arrayDivisionAdjoint_*_jac.log", "arrayDivisionAdjoint_check.log");
+regexBool(readFile("arrayDivisionAdjoint_check.log"),"^true");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"arrayDivisionVector", "arrayDivisionVector_init.xml"}
+// ""
+// {"arrayDivisionSlice", "arrayDivisionSlice_init.xml"}
+// ""
+// true
+// true
+// ""
+// 0
+// true
+// endResult

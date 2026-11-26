@@ -1,0 +1,80 @@
+// name: reductionAdjointScope
+// keywords: NewBackend, differentiation, jacobian, adjoint, reductions, iterators
+// status: correct
+// teardown_command: rm -f reductionAdjointScope_*_jac.log reductionAdjointScope_check.log
+
+loadString("
+package NBReductionAdjointScope
+  model Simple
+    Real x[10](each start=1,each fixed=true);
+    Real q;
+  equation
+    q=sum(x[i]/(i+1) for i in 1:10);
+    for i in 1:10 loop
+      der(x[i])=-i*x[i]+0.01*i*q;
+    end for;
+  end Simple;
+  model Nested
+    Real x[10](start={1,2,3,4,5,2,3,4,5,6},each fixed=true);
+    Real q;
+    Real w;
+    Real empty;
+  equation
+    q=sum(x[5*(i-1)+j]^2/(i+j) for i in 1:2,j in 5:-2:1);
+    w=sum(sum(x[5*(i-1)+j]/(j+1) for j in 1:5) for i in 1:2);
+    empty=sum(x[i] for i in 1:0);
+    for i in 1:2 loop
+      for j in 1:5 loop
+        der(x[5*(i-1)+j])=-j*x[5*(i-1)+j]+0.001*(i+j)*q+0.01*j*w+empty;
+      end for;
+    end for;
+  end Nested;
+  model Constructor
+    Real x[10](each start=1,each fixed=true);
+    Real q;
+  equation
+    q={x[i]^2 for i in 10:-1:1}*{1,2,3,4,5,6,7,8,9,10};
+    for i in 1:10 loop
+      der(x[i])=-i*x[i]+0.001*i*q;
+    end for;
+  end Constructor;
+end NBReductionAdjointScope;
+"); getErrorString();
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(NBReductionAdjointScope.Simple,stopTime=0.01,fileNamePrefix="reductionScopeSimple"); getErrorString();
+buildModel(NBReductionAdjointScope.Nested,stopTime=0.01,fileNamePrefix="reductionScopeNested"); getErrorString();
+buildModel(NBReductionAdjointScope.Constructor,stopTime=0.01,fileNamePrefix="reductionScopeConstructor"); getErrorString();
+
+echo(false);
+ok := true;
+for prefix in {"reductionScopeSimple", "reductionScopeNested", "reductionScopeConstructor"} loop
+  for method in {"coloredSymbolical", "coloredSymbolicalAdjoint", "bicoloredSymbolical"} loop
+    result := simulate(NBReductionAdjointScope.Simple,stopTime=0.01,
+      simflags="-s=dassl -jacobian=" + method + " -lv=LOG_JAC",resimulateExecutable=prefix);
+    ok := ok and result.resultFile <> "" and regexBool(result.messages,"Using Jacobian method: " + method + "\\.");
+    writeFile("reductionAdjointScope_" + prefix + "_" + method + "_jac.log",result.messages);
+  end for;
+end for;
+echo(true);
+ok;
+getErrorString();
+system("awk '/J\\(row=/ { entries[FILENAME]++; if (tolower($0) ~ /= [-+]?(nan|inf)/) bad=1 } /Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n[FILENAME]++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { for (i=1; i<ARGC; i++) if (!n[ARGV[i]] || !entries[ARGV[i]]) bad=1; print (bad ? \"false\" : \"true\") }' reductionAdjointScope_*_jac.log", "reductionAdjointScope_check.log");
+regexBool(readFile("reductionAdjointScope_check.log"),"^true");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"reductionScopeSimple", "reductionScopeSimple_init.xml"}
+// ""
+// {"reductionScopeNested", "reductionScopeNested_init.xml"}
+// ""
+// {"reductionScopeConstructor", "reductionScopeConstructor_init.xml"}
+// ""
+// true
+// true
+// ""
+// 0
+// true
+// endResult

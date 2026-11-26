@@ -1,0 +1,73 @@
+// name: scalarCallAdjoint
+// keywords: NewBackend, differentiation, jacobian, adjoint, functions
+// status: correct
+// teardown_command: rm -f scalarCallAdjoint_*_jac.log scalarCallAdjoint_check.log
+
+loadString("
+package NBScalarCallAdjoint
+  function f
+    input Real u;
+    input Real v;
+    input Integer n;
+    output Real w;
+  protected
+    Integer i;
+  algorithm
+    i := 1;
+    while i < n loop
+      i := i + 1;
+    end while;
+    w := u*u + 3*v;
+  end f;
+  function g
+    input Real u[2];
+    output Real w;
+  protected
+    Integer i;
+  algorithm
+    i := 1;
+    while i < 2 loop
+      i := i + 1;
+    end while;
+    w := u[1]*u[2];
+  end g;
+  model M
+    Real x(start=2, fixed=true);
+    Real y(start=3, fixed=true);
+    Real z(start=1, fixed=true);
+  equation
+    der(x) = 0;
+    der(y) = 0;
+    der(z) = f(x*y, x, 2) + g({x,y});
+  end M;
+end NBScalarCallAdjoint;
+"); getErrorString();
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(NBScalarCallAdjoint.M, stopTime=0.01, fileNamePrefix="scalarCallAdjoint"); getErrorString();
+echo(false);
+ok := true;
+for method in {"coloredSymbolical", "coloredSymbolicalAdjoint", "bicoloredSymbolical"} loop
+  result := simulate(NBScalarCallAdjoint.M, stopTime=0.01,
+    simflags="-s=dassl -jacobian=" + method + " -lv=LOG_JAC", resimulateExecutable="scalarCallAdjoint");
+  ok := ok and result.resultFile <> "" and regexBool(result.messages, "Using Jacobian method: " + method + "\\.");
+  writeFile("scalarCallAdjoint_" + method + "_jac.log", result.messages);
+end for;
+echo(true);
+ok;
+getErrorString();
+system("awk '/J\\(row=/ { entries[FILENAME]++; if (tolower($0) ~ /= [-+]?(nan|inf)/) bad=1 } /Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n[FILENAME]++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { for (i=1; i<ARGC; i++) if (!n[ARGV[i]] || !entries[ARGV[i]]) bad=1; print (bad ? \"false\" : \"true\") }' scalarCallAdjoint_*_jac.log", "scalarCallAdjoint_check.log");
+regexBool(readFile("scalarCallAdjoint_check.log"), "^true");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"scalarCallAdjoint", "scalarCallAdjoint_init.xml"}
+// ""
+// true
+// true
+// ""
+// 0
+// true
+// endResult

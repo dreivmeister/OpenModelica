@@ -255,7 +255,7 @@ extern "C" int computeColPackStarBicoloring(
 
     ColPack::BipartiteGraphBicoloringInterface coloring(
         SRC_MEM_ADOLC, sparsity.data(), static_cast<int>(nRows), static_cast<int>(nCols));
-    if (coloring.Bicoloring("LARGEST_FIRST", "IMPLICIT_COVERING__STAR_BICOLORING") != _TRUE) {
+    if (coloring.Bicoloring("DYNAMIC_LARGEST_FIRST", "IMPLICIT_COVERING__STAR_BICOLORING") != _TRUE) {
       return 0;
     }
 

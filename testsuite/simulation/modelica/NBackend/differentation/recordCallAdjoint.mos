@@ -1,0 +1,99 @@
+// name: recordCallAdjoint
+// keywords: NewBackend, differentiation, jacobian, adjoint, records, functions
+// status: correct
+// teardown_command: rm -f recordCallAdjoint_*_jac.log recordCallAdjoint_check.log
+
+loadString("
+package NBRecordCallAdjoint
+  record Pair
+    Real a;
+    Real b;
+  end Pair;
+  record R
+    Pair p;
+    Real a[2];
+  end R;
+  function f
+    input R r;
+    input Real s;
+    input Real k;
+    output Real v;
+  algorithm
+    v:=r.p.a^2+3*r.p.b+r.a[1]*r.a[2]+s*r.p.a+k*r.a[2];
+    annotation(Inline=false);
+  end f;
+  function g
+    input R r;
+    input Real s;
+    input Real k;
+    output Real v;
+  algorithm
+    v:=r.p.a^2+3*r.p.b+r.a[1]*r.a[2]+s*r.p.a+k*r.a[2];
+    annotation(Inline=false, derivative(zeroDerivative=k)=dg);
+  end g;
+  function dg
+    input R r;
+    input Real s;
+    input Real k;
+    input R dr;
+    input Real ds;
+    output Real dv;
+  algorithm
+    dv:=(2*r.p.a+s)*dr.p.a+3*dr.p.b+r.a[2]*dr.a[1]+(r.a[1]+k)*dr.a[2]+r.p.a*ds;
+    annotation(Inline=false);
+  end dg;
+  model M
+    parameter Boolean annotated=false;
+    parameter Real k=0.7;
+    Real x[2,5](start={{1,2,3,4,5},{2,3,4,5,6}}, each fixed=true);
+    R r[2];
+    Real v[2];
+  equation
+    for i in 1:2 loop
+      r[i]=R(Pair(x[i,1],x[i,2]),{x[i,3],x[i,4]});
+      v[i]=if annotated then g(r[i],x[i,5],k) else f(r[i],x[i,5],k);
+      for j in 1:5 loop
+        der(x[i,j])=-j*x[i,j]+0.01*(i+j)*v[i];
+      end for;
+    end for;
+  end M;
+end NBRecordCallAdjoint;
+"); getErrorString();
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(NBRecordCallAdjoint.M, stopTime=0.01, fileNamePrefix="recordCallGenerated"); getErrorString();
+setParameterValue(NBRecordCallAdjoint.M, annotated, true); getErrorString();
+buildModel(NBRecordCallAdjoint.M, stopTime=0.01, fileNamePrefix="recordCallAnnotated"); getErrorString();
+
+echo(false);
+ok := true;
+for prefix in {"recordCallGenerated", "recordCallAnnotated"} loop
+  for method in {"coloredSymbolical", "coloredSymbolicalAdjoint", "bicoloredSymbolical"} loop
+    result := simulate(NBRecordCallAdjoint.M, stopTime=0.01,
+      simflags="-s=dassl -jacobian=" + method + " -lv=LOG_JAC", resimulateExecutable=prefix);
+    ok := ok and result.resultFile <> "" and regexBool(result.messages, "Using Jacobian method: " + method + "\\.");
+    writeFile("recordCallAdjoint_" + prefix + "_" + method + "_jac.log", result.messages);
+  end for;
+end for;
+echo(true);
+ok;
+getErrorString();
+system("awk '/J\\(row=/ { entries[FILENAME]++; if (tolower($0) ~ /= [-+]?(nan|inf)/) bad=1 } /Max absolute difference:/ { sub(/^.*difference: /, \"\"); split($0, a); n[FILENAME]++; if (a[1] !~ /^[0-9.]+([eE][-+]?[0-9]+)?$/ || a[1]+0 > 1e-4) bad=1 } END { for (i=1; i<ARGC; i++) if (!n[ARGV[i]] || !entries[ARGV[i]]) bad=1; print (bad ? \"false\" : \"true\") }' recordCallAdjoint_*_jac.log", "recordCallAdjoint_check.log");
+regexBool(readFile("recordCallAdjoint_check.log"), "^true");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"recordCallGenerated", "recordCallGenerated_init.xml"}
+// ""
+// true
+// ""
+// {"recordCallAnnotated", "recordCallAnnotated_init.xml"}
+// ""
+// true
+// true
+// ""
+// 0
+// true
+// endResult
