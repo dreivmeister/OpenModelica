@@ -56,6 +56,8 @@ public
   import ComponentRef = NFComponentRef;
   import Dimension = NFDimension;
   import Expression = NFExpression;
+  import ExpandExp = NFExpandExp;
+  import ExpressionIterator = NFExpressionIterator;
   import InstContext = NFInstContext;
   import NFInstNode.{InstNode, CachedData};
   import NFFunction.{Function, Slot};
@@ -756,10 +758,6 @@ public
     UnorderedMap<ComponentRef, list<Expression>> amap;
     list<ComponentRef> keys;
     list<Expression> taggedTerms;
-    Expression accRhs;
-    Type vty;
-    NFOperator.SizeClassification sc;
-    Operator addOp;
     ComponentRef key;
   algorithm
     stmts := {};
@@ -773,29 +771,8 @@ public
         // TODO: and could probably/surely remove the original variable cref from the map entirely
         taggedTerms := UnorderedMap.getOrFail(key, amap);
         if not listEmpty(taggedTerms) then
-          // Build RHS: key + sum(terms)
-          // TODO: Turn this into a single multary construction
-          // Use subscripted type so indexed crefs in FOR bodies become scalar assignments.
-          vty := ComponentRef.getSubscriptedType(key, true);
-          sc := sizeClassificationFromType(vty);
-          addOp := Operator.fromClassification((NFOperator.MathClassification.ADDITION, sc), vty);
-          // First sum the terms if there are more than one; if only one term, use it directly
-          if List.hasOneElement(taggedTerms) then
-            accRhs := listHead(taggedTerms);
-          else
-            accRhs := SimplifyExp.simplify(Expression.MULTARY(taggedTerms, {}, addOp));
-          end if;
-
-          // Basic accumulation only: v := v + sum(terms)
-          accRhs := SimplifyExp.simplify(Expression.MULTARY({Expression.fromCref(key), accRhs}, {}, addOp));
-          accRhs := Expression.map(accRhs, Expression.repairOperator);
-          // Emit accumulation statement because we put this into an algorithm body
-          stmts := Statement.ASSIGNMENT(
-            Expression.fromCref(key),
-            accRhs,
-            vty,
-            DAE.emptyElementSource
-          ) :: stmts;
+          // Include scope subscripts, as for the original accumulation assignment.
+          stmts := listAppend(makeAdjointAccumulation(Expression.fromCref(key, true), taggedTerms), stmts);
         end if;
       end for;
 
@@ -804,6 +781,34 @@ public
       diffArguments.adjoint_map := SOME(amap);
     end if;
   end makeAdjointAccumulationStatements;
+
+  function makeAdjointAccumulation
+    "Accumulate ordinary record adjoints field by field; records have no built-in addition."
+    input Expression lhs;
+    input list<Expression> terms;
+    input Boolean recordField = false;
+    output list<Statement> stmts = {};
+  protected
+    Type ty = Expression.typeOf(lhs);
+    Type elem_ty = Type.arrayElementType(ty);
+    Operator addOp;
+    Expression rhs;
+    String name;
+  algorithm
+    if Type.isRecord(elem_ty) and not Restriction.isOperatorRecord(Class.restriction(InstNode.getClass(Type.complexNode(elem_ty)))) then
+      for field in Class.getComponents(InstNode.getClass(Type.complexNode(elem_ty))) loop
+        name := InstNode.name(field);
+        stmts := listAppend(makeAdjointAccumulation(Expression.recordElement(name, lhs),
+          list(Expression.recordElement(name, term) for term in terms), recordField = true), stmts);
+      end for;
+    elseif not recordField or Type.isReal(elem_ty) or Type.isRecord(elem_ty) then
+      addOp := Operator.fromClassification((NFOperator.MathClassification.ADDITION, sizeClassificationFromType(ty)), ty);
+      rhs := if List.hasOneElement(terms) then listHead(terms) else SimplifyExp.simplify(Expression.MULTARY(terms, {}, addOp));
+      rhs := SimplifyExp.simplify(Expression.MULTARY({lhs, rhs}, {}, addOp));
+      rhs := Expression.map(rhs, Expression.repairOperator);
+      stmts := {Statement.ASSIGNMENT(lhs, rhs, ty, DAE.emptyElementSource)};
+    end if;
+  end makeAdjointAccumulation;
 
   function differentiateIfEquationBody
     input output IfEquationBody body;
@@ -898,11 +903,13 @@ public
 
       // [a, b, c, ...]' = [a', b', c', ...]
       case Expression.ARRAY() algorithm
-        if isReverse and Type.isArray(Expression.typeOf(diffArguments.current_grad)) then
+        if isReverse then
           current_grad := diffArguments.current_grad;
+          elem2 := Expression.repairOperator(current_grad);
           arr := arrayCopy(exp.elements);
           for i in 1:arrayLength(arr) loop
-            diffArguments.current_grad := Expression.applySubscripts({Subscript.INDEX(Expression.INTEGER(i))}, current_grad);
+            diffArguments.current_grad := if Type.isArray(Expression.typeOf(elem2)) then Expression.applySubscripts(
+              {Subscript.INDEX(Expression.INTEGER(i))}, elem2, true) else elem2;
             (elem1, diffArguments) := differentiateExpression(arr[i], diffArguments);
             arrayUpdate(arr, i, elem1);
           end for;
@@ -1750,7 +1757,12 @@ public
 
       // for array constructors only differentiate the argument
       case ret as Expression.CALL(call = call as Call.TYPED_ARRAY_CONSTRUCTOR()) algorithm
-        (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map) then
+          diffArguments := differentiateIteratorBodyAdjoint(call.exp, listReverse(call.iters), true, diffArguments);
+          (arg, diffArguments) := differentiateExpressionNoCollect(call.exp, diffArguments);
+        else
+          (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        end if;
         call.exp := arg;
         ret.call := call;
       then (ret, diffArguments);
@@ -1850,7 +1862,13 @@ public
           end for;
 
           // differentiate type arguments and append to original ones
-          (arguments, diffArguments) := List.mapFold(arguments, differentiateExpression, diffArguments);
+          if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map)
+              and Type.isReal(Expression.typeOf(exp)) then
+            diffArguments := differentiateCallAdjoint(call, der_func, arguments, diffArguments);
+            (arguments, diffArguments) := List.mapFold(arguments, differentiateExpressionNoCollect, diffArguments);
+          else
+            (arguments, diffArguments) := List.mapFold(arguments, differentiateExpression, diffArguments);
+          end if;
           if diffArguments.diffType <> DifferentiationType.FUNCTION and not skippedVarying and List.all(arguments, isZeroDerivative)
              and not Type.isTuple(Expression.typeOf(exp)) and not Type.isComplex(Type.arrayElementType(Expression.typeOf(exp)))
              and (not Type.isArray(Expression.typeOf(exp)) or Type.hasKnownSize(Expression.typeOf(exp))) then
@@ -1880,6 +1898,80 @@ public
     end if;
   end differentiateCall;
 
+  function functionAdjointDirections
+    "Pair each real input leaf with a unit direction of the whole argument's type."
+    input Expression arg;
+    output list<tuple<Expression, Expression>> directions = {};
+  protected
+    Type ty = Expression.typeOf(arg);
+    Expression leaf, seed, element;
+    list<Expression> zeros, fields;
+    list<tuple<Expression, Expression>> children;
+    InstNode node;
+    Integer i = 1;
+  algorithm
+    if Type.isArray(ty) then
+      zeros := list(makeZero(Type.unliftArray(ty)) for j in 1:Dimension.size(listHead(Type.arrayDims(ty))));
+      for zero in zeros loop
+        element := Expression.applySubscripts({Subscript.INDEX(Expression.INTEGER(i))}, arg, true);
+        children := functionAdjointDirections(element);
+        for child in children loop
+          (leaf, seed) := child;
+          fields := List.set(zeros, i, seed);
+          directions := (leaf, Expression.makeArray(ty, listArray(fields))) :: directions;
+        end for;
+        i := i + 1;
+      end for;
+    elseif Type.isRecord(ty) then
+      node := Type.complexNode(ty);
+      zeros := list(makeZero(InstNode.getType(comp)) for comp in Class.getComponents(InstNode.getClass(node)));
+      for comp in Class.getComponents(InstNode.getClass(node)) loop
+        element := Expression.recordElement(InstNode.name(comp), arg);
+        children := functionAdjointDirections(element);
+        for child in children loop
+          (leaf, seed) := child;
+          fields := List.set(zeros, i, seed);
+          directions := (leaf, Expression.makeRecord(InstNode.fullPath(node), ty, fields)) :: directions;
+        end for;
+        i := i + 1;
+      end for;
+    elseif Type.isReal(ty) then
+      directions := {(arg, makeOne(ty))};
+    end if;
+    directions := listReverse(directions);
+  end functionAdjointDirections;
+
+  function differentiateCallAdjoint
+    "Evaluate the existing directional derivative on input basis vectors to form the pullback."
+    input Call call;
+    input Function der_func;
+    input list<Expression> arguments;
+    input output DifferentiationArguments diffArguments;
+  protected
+    Expression upstream = diffArguments.current_grad;
+    Expression leaf, seed, directional, unused;
+    list<Expression> zeros = list(makeZero(Expression.typeOf(arg)) for arg in arguments);
+    list<Expression> seeds;
+    list<tuple<Expression, Expression>> directions;
+    Integer i = 1;
+  algorithm
+    for arg in arguments loop
+      directions := functionAdjointDirections(arg);
+      for direction in directions loop
+        (leaf, seed) := direction;
+        if BackendUtil.containsContinuousVar(leaf) then
+          seeds := List.set(zeros, i, seed);
+          directional := Expression.CALL(Call.makeTypedCall(der_func, listAppend(Call.arguments(call), seeds),
+            Call.variability(call), Call.purity(call)));
+          diffArguments.current_grad := Expression.BINARY(upstream, Operator.makeMul(Type.REAL()), directional);
+          (unused, diffArguments) := differentiateExpression(leaf, diffArguments);
+        end if;
+      end for;
+      i := i + 1;
+    end for;
+    diffArguments.current_grad := upstream;
+  end differentiateCallAdjoint;
+
   function differentiateReduction
     "This function differentiates reduction expressions with respect to a given variable.
     Also creates and multiplies inner derivatives."
@@ -1893,7 +1985,12 @@ public
         Expression arg;
 
       case Expression.CALL(call = call as Call.TYPED_REDUCTION()) guard(name == "sum") algorithm
-        (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        if diffArguments.collectAdjoints and isSome(diffArguments.adjoint_map) then
+          diffArguments := differentiateIteratorBodyAdjoint(call.exp, listReverse(call.iters), false, diffArguments);
+          (arg, diffArguments) := differentiateExpressionNoCollect(call.exp, diffArguments);
+        else
+          (arg, diffArguments) := differentiateExpression(call.exp, diffArguments);
+        end if;
         call.exp := arg;
         exp.call := call;
       then exp;
@@ -1905,6 +2002,44 @@ public
       then fail();
     end match;
   end differentiateReduction;
+
+  function differentiateIteratorBodyAdjoint
+    "Instantiate bound iterators before collecting contributions into the outer adjoint map."
+    input Expression body;
+    input list<tuple<InstNode, Expression>> iterators;
+    input Boolean arrayConstructor;
+    input output DifferentiationArguments diffArguments;
+  protected
+    InstNode node;
+    Expression range, value, instantiated, unused;
+    Expression upstream = diffArguments.current_grad;
+    Expression gradient = if arrayConstructor then Expression.repairOperator(upstream) else upstream;
+    list<tuple<InstNode, Expression>> rest;
+    ExpressionIterator rangeIterator;
+    Integer index = 1;
+    Boolean expanded;
+  algorithm
+    if listEmpty(iterators) then
+      (unused, diffArguments) := differentiateExpression(SimplifyExp.simplify(body), diffArguments);
+    else
+      (node, range) :: rest := iterators;
+      (range, expanded) := ExpandExp.expand(range, backend = true);
+      if not expanded then
+        Error.addMessage(Error.INTERNAL_ERROR, {getInstanceName() + " cannot expand iterator range " + Expression.toString(range)});
+        fail();
+      end if;
+      rangeIterator := ExpressionIterator.fromExp(range);
+      while ExpressionIterator.hasNext(rangeIterator) loop
+        (rangeIterator, value) := ExpressionIterator.next(rangeIterator);
+        instantiated := Expression.replaceIterator(body, node, value);
+        diffArguments.current_grad := if arrayConstructor and Type.isArray(Expression.typeOf(gradient)) then
+          Expression.applySubscripts({Subscript.INDEX(Expression.INTEGER(index))}, gradient, true) else upstream;
+        diffArguments := differentiateIteratorBodyAdjoint(instantiated, rest, arrayConstructor, diffArguments);
+        index := index + 1;
+      end while;
+    end if;
+    diffArguments.current_grad := upstream;
+  end differentiateIteratorBodyAdjoint;
 
   function differentiateBuiltinCall
     "This function differentiates built-in call expressions with respect to a given variable.
@@ -3698,7 +3833,7 @@ public
             denom2 := Expression.BINARY(exp2, powOp, Expression.REAL(2.0));
 
             // Build numerator = upstream .* f  with proper size classification
-            numUF := Expression.BINARY(current_grad, if Type.isArray(Expression.typeOf(exp1)) then Operator.makeScalarProduct(operator.ty) else Operator.fromClassification(
+            numUF := Expression.BINARY(current_grad, if Type.isArray(Expression.typeOf(exp1)) then Operator.makeScalarProduct(Type.REAL()) else Operator.fromClassification(
               (NFOperator.MathClassification.MULTIPLICATION, NFOperator.SizeClassification.SCALAR),
               Type.REAL()), exp1);
 
@@ -4080,7 +4215,7 @@ public
           local
             Operator mOp;
             list<Expression> rA;
-          case Expression.MULTARY(operator = mOp, arguments = rA)
+          case Expression.MULTARY(operator = mOp, arguments = rA, inv_arguments = {})
             guard Operator.getMathClassification(mOp) == NFOperator.MathClassification.MULTIPLICATION
           then rA;
           else {restProd};

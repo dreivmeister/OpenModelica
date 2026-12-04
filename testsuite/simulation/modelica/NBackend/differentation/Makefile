@@ -5,6 +5,7 @@ adjoint_jacobian1.mos \
 adjoint_jacobian2.mos \
 adjoint_jacobian3.mos \
 adjoint_jacobian4.mos \
+adjoint_jacobian4_evaluation.mos \
 adjoint_jacobian5.mos \
 adjointCat.mos \
 adjointArrayQuotient.mos \
@@ -20,6 +21,13 @@ AlgLinearSystem.mos \
 ArrayLinearSystem.mos \
 numericJacobianRows.mos \
 tornNLSJacobianRows.mos \
+tornAdjointJacobian.mos \
+tornArrayAdjointShape.mos \
+arrayAdjointScalarRows.mos \
+arrayAdjointGradient.mos \
+arrayDivisionAdjoint.mos \
+adjointNestedDivision.mos \
+genericAdjointSlice.mos \
 symbolicJacobianEntries.mos \
 derSeedJacobian.mos \
 tupleAssignmentDerivative.mos \
@@ -29,6 +37,10 @@ recordArgumentDerivative.mos \
 loopJacobianIterators.mos \
 integerEnumDerivative.mos \
 higherFunctionDerivative.mos \
+recordCallAdjoint.mos \
+recordEquationAdjoint.mos \
+scalarCallAdjoint.mos \
+reductionAdjointScope.mos \
 
 # test that currently fail. Move up when fixed.
 # Run make failingtest
