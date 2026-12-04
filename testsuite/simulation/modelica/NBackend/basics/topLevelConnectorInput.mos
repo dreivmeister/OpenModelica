@@ -1,0 +1,55 @@
+// name: topLevelConnectorInput
+// keywords: NewBackend connector input
+// status: correct
+// cflags: --newBackend
+
+loadString("
+connector Inlet
+  input Real T;
+end Inlet;
+
+model Worker
+  Inlet inlet;
+  output Real y;
+equation
+  y = 2*inlet.T;
+end Worker;
+
+model TopConnectorInput
+  Inlet inlet(T(start=3));
+  Inlet unused;
+  Worker worker;
+  output Real y;
+equation
+  connect(inlet, worker.inlet);
+  y = worker.y;
+end TopConnectorInput;
+"); getErrorString();
+
+simulate(TopConnectorInput, stopTime=0.1); getErrorString();
+val(y, 0.1);
+simulate(TopConnectorInput, stopTime=0.1, simflags="-override=inlet.T=4"); getErrorString();
+val(y, 0.1);
+
+// Result:
+// true
+// ""
+// record SimulationResult
+//     resultFile = "TopConnectorInput_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.1, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'TopConnectorInput', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 6.0
+// record SimulationResult
+//     resultFile = "TopConnectorInput_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.1, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'TopConnectorInput', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = '-override=inlet.T=4'",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 8.0
+// endResult

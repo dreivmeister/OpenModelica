@@ -336,6 +336,13 @@ public
     input Variable variable;
     output Boolean topInput = ComponentRef.isTopLevel(variable.name) and
                               variable.attributes.direction == Direction.INPUT;
+  protected
+    ComponentRef parent;
+  algorithm
+    if not topInput and variable.attributes.direction == Direction.INPUT and ComponentRef.isQualified(variable.name) then
+      parent := ComponentRef.rest(variable.name);
+      topInput := ComponentRef.isTopLevel(parent) and Type.isConnector(Type.arrayElementType(ComponentRef.nodeType(parent)));
+    end if;
   end isTopLevelInput;
 
   function isPublic

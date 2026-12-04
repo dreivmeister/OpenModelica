@@ -6,6 +6,8 @@ adjoint_jacobian2.mos \
 adjoint_jacobian3.mos \
 adjoint_jacobian4.mos \
 adjoint_jacobian5.mos \
+adjointCat.mos \
+adjointArrayQuotient.mos \
 symbolicJacobianEvaluation.mos \
 allTheBuildins.mos \
 atan2Derivative.mos \

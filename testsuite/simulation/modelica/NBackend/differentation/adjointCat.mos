@@ -1,0 +1,120 @@
+// name: adjointCat
+// keywords: NewBackend adjoint cat array Jacobian
+// status: correct
+// teardown_command: rm -f AdjointCat*
+
+// Inline after function-alias extraction so differentiation sees the cat calls.
+loadString("
+model AdjointCat
+  function f1
+    input Real a[1]; input Real b[2]; input Real c[1]; output Real y;
+  algorithm
+    y := sum(cat(1, a, b, c) .* {1,2,3,4});
+    annotation(Inline=true);
+  end f1;
+  function f2
+    input Real a[2,1]; input Real b[2,2]; input Real c[2,1]; output Real y;
+  algorithm
+    y := sum(cat(2, a, b, c) .* [1,2,3,4;5,6,7,8]);
+    annotation(Inline=true);
+  end f2;
+  function f3
+    input Real a[2,2,1]; input Real b[2,2,2]; input Real c[2,2,1]; output Real y;
+  algorithm
+    y := sum(cat(3, a, b, c) .* {{{1,2,3,4},{5,6,7,8}},{{9,10,11,12},{13,14,15,16}}});
+    annotation(Inline=true);
+  end f3;
+  function repeated
+    input Real a[2]; output Real y;
+  algorithm
+    y := sum(cat(1, a, a) .* {1,2,3,4});
+    annotation(Inline=true);
+  end repeated;
+  function unweighted
+    input Real a[2]; input Real b[1]; output Real y;
+  algorithm
+    y := sum(cat(1, a, b));
+    annotation(Inline=true);
+  end unweighted;
+  Real x[19](each start=1, each fixed=true);
+equation
+  der(x[1]) = f1({x[4]}, {x[5],x[6]}, {x[7]});
+  der(x[2]) = f2({{x[4]},{x[8]}}, {{x[5],x[6]},{x[9],x[10]}}, {{x[7]},{x[11]}});
+  der(x[3]) = f3({{{x[4]},{x[8]}},{{x[12]},{x[16]}}},
+                  {{{x[5],x[6]},{x[9],x[10]}},{{x[13],x[14]},{x[17],x[18]}}},
+                  {{{x[7]},{x[11]}},{{x[15]},{x[19]}}});
+  der(x[4]) = repeated(x[5:6]);
+  der(x[5]) = unweighted(x[6:7], x[8:8]);
+  for i in 6:19 loop
+    der(x[i]) = -x[i];
+  end for;
+end AdjointCat;
+"); getErrorString();
+setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(AdjointCat, stopTime=1e-5, numberOfIntervals=1); getErrorString();
+echo(false);
+res := simulate(AdjointCat, simflags="-s=dassl -jacobian=coloredSymbolicalAdjoint -initialStepSize=1e-5 -lv=LOG_JAC", resimulateExecutable="AdjointCat");
+msg := res.messages;
+ok := true;
+for row in 0:2 loop
+  for col in 3:(3 + 4 * 2^row - 1) loop
+    ok := ok and regexBool(msg, "J[(]row=" + String(row) + ":.*col=" + String(col) + ":.* = " + String(col - 2) + " [[]");
+  end for;
+end for;
+echo(true);
+getErrorString();
+ok;
+regexBool(msg, "initialization finished successfully") and regexBool(msg, "simulation finished successfully");
+regexBool(msg, "J[(]row=3:.*col=4:.* = 4 [[]") and regexBool(msg, "J[(]row=3:.*col=5:.* = 6 [[]") and regexBool(msg, "J[(]row=4:.*col=5:.* = 1 [[]") and regexBool(msg, "J[(]row=4:.*col=7:.* = 1 [[]");
+echo(false);
+res := simulate(AdjointCat, simflags="-s=dassl -jacobian=bicoloredSymbolical -initialStepSize=1e-5 -lv=LOG_JAC", resimulateExecutable="AdjointCat");
+msg := res.messages;
+ok := true;
+for row in 0:2 loop
+  for col in 3:(3 + 4 * 2^row - 1) loop
+    ok := ok and regexBool(msg, "J[(]row=" + String(row) + ":.*col=" + String(col) + ":.* = " + String(col - 2) + " [[]");
+  end for;
+end for;
+echo(true);
+getErrorString();
+ok;
+regexBool(msg, "initialization finished successfully") and regexBool(msg, "simulation finished successfully");
+regexBool(msg, "J[(]row=3:.*col=4:.* = 4 [[]") and regexBool(msg, "J[(]row=3:.*col=5:.* = 6 [[]") and regexBool(msg, "J[(]row=4:.*col=5:.* = 1 [[]") and regexBool(msg, "J[(]row=4:.*col=7:.* = 1 [[]");
+echo(false);
+res := simulate(AdjointCat, simflags="-s=dassl -jacobian=coloredSymbolical -initialStepSize=1e-5 -lv=LOG_JAC", resimulateExecutable="AdjointCat");
+msg := res.messages;
+ok := true;
+for row in 0:2 loop
+  for col in 3:(3 + 4 * 2^row - 1) loop
+    ok := ok and regexBool(msg, "J[(]row=" + String(row) + ":.*col=" + String(col) + ":.* = " + String(col - 2) + " [[]");
+  end for;
+end for;
+echo(true);
+getErrorString();
+ok;
+regexBool(msg, "initialization finished successfully") and regexBool(msg, "simulation finished successfully");
+regexBool(msg, "J[(]row=3:.*col=4:.* = 4 [[]") and regexBool(msg, "J[(]row=3:.*col=5:.* = 6 [[]") and regexBool(msg, "J[(]row=4:.*col=5:.* = 1 [[]") and regexBool(msg, "J[(]row=4:.*col=7:.* = 1 [[]");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"AdjointCat", "AdjointCat_init.xml"}
+// ""
+// true
+// ""
+// true
+// true
+// true
+// true
+// ""
+// true
+// true
+// true
+// true
+// ""
+// true
+// true
+// true
+// endResult

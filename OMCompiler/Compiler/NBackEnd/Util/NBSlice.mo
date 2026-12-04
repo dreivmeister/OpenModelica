@@ -1507,7 +1507,7 @@ protected
           resolveMixed(cref, original_cref, eqn_name, skip_idx, ty, frames, iter_size, regulars, map, m, mapping, modes);
         else
           // II.3 all reduced - full dependency per row. scalarize and add to all rows of the equation
-          resolveAllReduced(cref, original_cref, eqn_name, skip_idx, size, iter_size, frames, rep, map, m, mapping, modes);
+          resolveAllReduced(cref, original_cref, eqn_name, skip_idx, size, iter_size, frames, rep, map, m, mapping, modes, Type.sizeOf(ty, true));
         end if;
 
       end for;
@@ -1567,7 +1567,7 @@ protected
     elseif scal_size > size then
       // undetected full dependency caused by non-evaluable subscripts, this can happen by inlining functions
       // II.3 all reduced - full dependency per row. scalarize and add to all rows of the equation
-      resolveAllReduced(cref, original_cref, eqn_name, skip_idx, size, iter_size, frames, rep, map, m, mapping, modes);
+      resolveAllReduced(cref, original_cref, eqn_name, skip_idx, size, iter_size, frames, rep, map, m, mapping, modes, if stride > 0 then stride else body_size);
     end if;
     // scal_size == 0: all frame values are out-of-bounds, no real dependency — do nothing
   end resolveAllRegular;
@@ -1762,15 +1762,26 @@ protected
     input IntMatrix.Builder m;
     input Mapping mapping                                   "array <-> scalar index mapping";
     input ModeTable modes;
+    input Integer stride;
   protected
     Boolean repeated;
-    list<ComponentRef> scalarized;
+    list<ComponentRef> scalarized = {};
     list<Val2> scal_indices = {};
     Integer shift;
     Integer mode;
+    Boolean can_expand;
   algorithm
     repeated    := UnorderedSet.contains(cref, rep);
-    scalarized  := listReverse(ComponentRef.scalarizeAll(cref, true));
+    try
+      scalarized := listReverse(ComponentRef.scalarizeAll(cref, true));
+      can_expand := true;
+    else
+      can_expand := false;
+    end try;
+    if not can_expand then
+      resolveAllReducedFrames(cref, original_cref, eqn_name, skip_idx, size, iter_size, stride, frames, repeated, map, m, mapping, modes);
+      return;
+    end if;
     for scal in scalarized loop
       scal_indices := getCrefInFrameIndices(scal, frames, mapping, map, true) :: scal_indices;
     end for;
@@ -1790,6 +1801,45 @@ protected
       end for;
     end for;
   end resolveAllReduced;
+
+  function resolveAllReducedFrames
+    input ComponentRef cref, original_cref, eqn_name;
+    input Integer skip_idx, size, iter_size, stride;
+    input list<tuple<ComponentRef, Expression, Option<Iterator>>> frames;
+    input Boolean repeated;
+    input UnorderedMap<ComponentRef, Integer> map;
+    input IntMatrix.Builder m;
+    input Mapping mapping;
+    input ModeTable modes;
+  protected
+    ComponentRef final_cref;
+    Integer var_arr_idx, var_start, mode, body_size, complex_size;
+    list<Integer> sizes;
+    list<Expression> subs;
+    Type ty;
+    Pointer<Integer> row;
+    UnorderedMap<ComponentRef, Expression> replacements;
+  algorithm
+    if iter_size == 0 then return; end if;
+    (final_cref, var_arr_idx) := getVarArrIdx(cref, mapping, map);
+    (var_start, _) := mapping.var_AtS[var_arr_idx];
+    sizes := ComponentRef.sizes(final_cref, false, true);
+    subs := ComponentRef.subscriptsToExpression(cref, true);
+    ty := Type.arrayElementType(ComponentRef.getComponentType(cref));
+    body_size := intDiv(size, iter_size);
+    mode := Modes.add(modes, Mode.create(eqn_name, {original_cref}, not repeated));
+    replacements := UnorderedMap.new<Expression>(ComponentRef.hash, ComponentRef.isEqual);
+    row := Pointer.create(skip_idx);
+    if isSome(Type.complexSize(ty)) then
+      complex_size := Util.getOption(Type.complexSize(ty));
+      for i in 1:complex_size loop
+        Pointer.update(row, skip_idx);
+        resolveFrames(frames, complex_size :: sizes, Expression.INTEGER(i) :: subs, var_start, replacements, true, m, mode, stride, row, body_size);
+      end for;
+    else
+      resolveFrames(frames, sizes, subs, var_start, replacements, true, m, mode, stride, row, body_size);
+    end if;
+  end resolveAllReducedFrames;
 
   function resolveAllRegularPartial
     "II.1 partial out-of-bounds variant: some frame values produce invalid (out-of-bounds) subscripts.
@@ -1840,6 +1890,7 @@ protected
     input Integer mode                "index into the mode table";
     input Integer body_size;
     input Pointer<Integer> row;
+    input Integer row_count = 1;
   algorithm
     () := match frames
       local
@@ -1857,7 +1908,9 @@ protected
         r      := Pointer.access(row);
         values := resolveDimensionsSubscripts(sizes, subs, replacements, resize);
         for v in listReverse(values) loop
-          addMatrixEntry(m, r, locationToIndex(sizes, v, var_start), mode);
+          for offset in 0:row_count-1 loop
+            addMatrixEntry(m, r + offset, locationToIndex(sizes, v, var_start), mode);
+          end for;
         end for;
         Pointer.update(row, r + body_size);
       then ();
@@ -1882,7 +1935,7 @@ protected
         for index in iterator_lst loop
           UnorderedMap.add(iterator, Expression.INTEGER(index), replacements);
           Iterator.createMappedLocationReplacement(fmap, sub_idx, replacements);
-          resolveFrames(rest, sizes, subs, var_start, replacements, resize, m, mode, body_size, row);
+          resolveFrames(rest, sizes, subs, var_start, replacements, resize, m, mode, body_size, row, row_count);
           sub_idx := sub_idx + 1;
         end for;
       then ();
@@ -2386,12 +2439,15 @@ protected
 
       // just a single element; filter out-of-bounds values (Modelica arrays are 1-indexed)
       case Expression.INTEGER() then if rep.value >= 1 and rep.value <= size then {rep.value} else {};
+      case Expression.BOOLEAN() then {if rep.value then 2 else 1};
       case Expression.ENUM_LITERAL() then {rep.index};
 
       // build list from range
-      case Expression.RANGE() algorithm
+      case Expression.RANGE(start = Expression.INTEGER(), stop = Expression.INTEGER())
+        guard(isNone(rep.step) or Expression.isInteger(Util.getOption(rep.step))) algorithm
         (start, step, stop) := Expression.getIntegerRange(rep, resize);
-      then List.intRange3(start,step, stop);
+        if isNone(rep.step) then step := 1; end if;
+      then list(i for i guard(i >= 1 and i <= size) in List.intRange3(start, step, stop));
 
       // resolve individual array elements
       case Expression.ARRAY()

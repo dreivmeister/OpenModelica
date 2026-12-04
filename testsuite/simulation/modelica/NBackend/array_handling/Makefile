@@ -13,6 +13,7 @@ nestedForConnectRange.mos \
 sparsityMatrixResidual.mos \
 forNestedElseIf.mos \
 forSliceRowMajor.mos \
+iteratorDependentSlice.mos \
 sliceRangeSparsity.mos \
 sparsityScalarTemplates.mos \
 sparsityNegatedAlias.mos \

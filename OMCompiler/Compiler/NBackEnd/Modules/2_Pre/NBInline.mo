@@ -620,6 +620,11 @@ protected
       return;
     end if;
     var_ptr := VariablePointers.getVarSafe(variables, name);
+    var := Pointer.access(var_ptr);
+    // A subscripted argument need not cover every element of the array.
+    if Type.isArray(Variable.typeOf(var)) then
+      return;
+    end if;
 
     // records: recurse onto the children variables
     rec_children := BVariable.getRecordChildren(var_ptr);
@@ -637,7 +642,6 @@ protected
     // scalar leaf: merge the declared attributes onto the variable
     try
       src_attrs := nodeVariableAttributes(node);
-      var := Pointer.access(var_ptr);
       binfo := var.backendinfo;
       binfo.attributes := BackendExtension.VariableAttributes.merge(binfo.attributes, src_attrs);
       var.backendinfo := binfo;

@@ -1,0 +1,80 @@
+// name: iteratorDependentSlice
+// keywords: NewBackend iterator dependent slice reduction
+// status: correct
+// cflags: --newBackend
+// teardown_command: rm -f IteratorDependentSlice*
+
+loadString("
+model IteratorDependentSlice
+  Real x[6], y[6], z[6], w[6];
+equation
+  for i in 1:6 loop
+    x[i] = time + i;
+    y[i] = sum(x[i:6]);
+    z[i] = sum(x[1:i]);
+    w[i] = sum(x[i+1:6]);
+  end for;
+end IteratorDependentSlice;
+
+model IteratorDependentSliceStates
+  Real x[6](start={1,2,3,4,5,6}, each fixed=true), y[6];
+equation
+  for i in 1:6 loop
+    y[i] = sum(x[i:6]);
+    der(x[i]) = -y[i] + i;
+  end for;
+end IteratorDependentSliceStates;
+
+model IteratorDependentSliceNested
+  Real x[2,6], y[2,6], z[2,6];
+equation
+  for i in 1:2 loop
+    for j in 1:6 loop
+      x[i,j] = 10*i + j + time;
+      y[i,j] = sum(x[i,j:2:6]);
+      z[i,j] = sum(x[i,6:-2:j]);
+    end for;
+  end for;
+end IteratorDependentSliceNested;
+"); getErrorString();
+simulate(IteratorDependentSlice, stopTime=0.1); getErrorString();
+val(y[1], 0); val(y[2], 0); val(y[6], 0);
+val(z[1], 0); val(z[6], 0); val(w[6], 0); getErrorString();
+translateModel(IteratorDependentSliceStates); getErrorString();
+simulate(IteratorDependentSliceNested, stopTime=0.1); getErrorString();
+val(y[1,1], 0); val(y[2,2], 0); val(y[2,6], 0); val(z[1,1], 0); getErrorString();
+
+// Result:
+// true
+// ""
+// record SimulationResult
+//     resultFile = "IteratorDependentSlice_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.1, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'IteratorDependentSlice', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 21.0
+// 20.0
+// 6.0
+// 1.0
+// 21.0
+// 0.0
+// ""
+// true
+// ""
+// record SimulationResult
+//     resultFile = "IteratorDependentSliceNested_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.1, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'IteratorDependentSliceNested', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 39.0
+// 72.0
+// 26.0
+// 42.0
+// ""
+// endResult

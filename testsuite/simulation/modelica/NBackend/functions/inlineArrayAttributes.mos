@@ -1,0 +1,64 @@
+// name: inlineArrayAttributes
+// keywords: NewBackend inline array nominal
+// status: correct
+// cflags: --newBackend
+// teardown_command: rm -f InlineArrayAttributes*
+
+loadString("
+model InlineArrayAttributes
+  function f
+    input Real x(nominal=300, min=10);
+    output Real y;
+  algorithm
+    y := 2*x;
+    annotation(Inline=true);
+  end f;
+  Real x[2](each nominal=300), t[2], p[2];
+equation
+  x = t;
+  for i in 1:2 loop
+    p[i] = f(t[i]);
+    p[i] = time + 600;
+  end for;
+end InlineArrayAttributes;
+
+model InlinePartialAttributes
+  function f
+    input Real x(min=10, nominal=300);
+    output Real y;
+  algorithm
+    y := 2*x;
+    annotation(Inline=true);
+  end f;
+  Real x[2], y;
+equation
+  x[1] = time;
+  x[2] = time + 1;
+  y = f(x[1]);
+end InlinePartialAttributes;
+"); getErrorString();
+simulate(InlineArrayAttributes, stopTime=1, numberOfIntervals=1, outputFormat="mat"); getErrorString();
+val(x[1], 1); getErrorString();
+val(x[2], 1); getErrorString();
+translateModel(InlinePartialAttributes); getErrorString();
+system("grep -q 'min=\"10.0\"\\|nominal=\"300.0\"' InlinePartialAttributes_init.xml");
+
+// Result:
+// true
+// ""
+// record SimulationResult
+//     resultFile = "InlineArrayAttributes_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 1.0, numberOfIntervals = 1, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'InlineArrayAttributes', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 300.5
+// ""
+// 300.5
+// ""
+// true
+// ""
+// 1
+// endResult

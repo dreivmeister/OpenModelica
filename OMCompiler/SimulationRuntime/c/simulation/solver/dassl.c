@@ -377,6 +377,31 @@ int dassl_initial(DATA* data, threadData_t *threadData,
   }
   infoStreamPrint(OMC_LOG_SOLVER, 0, "jacobian is calculated by %s", JACOBIAN_METHOD_DESC[dasslData->dasslJacobian]);
 
+/* Diagnostic for Modelica Jacobian-coloring screens. Keep this after
+ * initSymbolicOdeJacobian(), because the sparse patterns and their colorings
+ * are constructed at runtime, not emitted as final color arrays by codegen. */
+{
+  JACOBIAN *jacForColorCount = jacobian;
+  int columnColors = -1;
+  int rowColors = -1;
+
+  if (dasslData->dasslJacobian == BICOLOREDSYMJAC) {
+    jacForColorCount = &(data->simulationInfo->analyticJacobians[data->callback->INDEX_JAC_A]);
+  }
+
+  if (jacForColorCount && jacForColorCount->sparsePattern) {
+    columnColors = jacForColorCount->sparsePattern->maxColors;
+  }
+  if (jacForColorCount && jacForColorCount->sparsePatternT) {
+    rowColors = jacForColorCount->sparsePatternT->maxColors;
+  }
+
+  infoStreamPrint(OMC_LOG_SOLVER, 0,
+    "OMC_JAC_COLOR_COUNTS columns=%d rows=%d total=%d",
+    columnColors, rowColors,
+    (columnColors >= 0 && rowColors >= 0) ? columnColors + rowColors : -1);
+}
+
   /* if FLAG_NO_ROOTFINDING is set, choose dassl with out internal root finding */
   if(omc_flag[FLAG_NO_ROOTFINDING])
   {

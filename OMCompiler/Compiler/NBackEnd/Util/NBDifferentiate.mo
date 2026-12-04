@@ -898,7 +898,18 @@ public
 
       // [a, b, c, ...]' = [a', b', c', ...]
       case Expression.ARRAY() algorithm
-        (arr, diffArguments) := Array.mapFold(exp.elements, differentiateExpression, diffArguments);
+        if isReverse and Type.isArray(Expression.typeOf(diffArguments.current_grad)) then
+          current_grad := diffArguments.current_grad;
+          arr := arrayCopy(exp.elements);
+          for i in 1:arrayLength(arr) loop
+            diffArguments.current_grad := Expression.applySubscripts({Subscript.INDEX(Expression.INTEGER(i))}, current_grad);
+            (elem1, diffArguments) := differentiateExpression(arr[i], diffArguments);
+            arrayUpdate(arr, i, elem1);
+          end for;
+          diffArguments.current_grad := current_grad;
+        else
+          (arr, diffArguments) := Array.mapFold(exp.elements, differentiateExpression, diffArguments);
+        end if;
         exp.elements := arr;
       then (exp, diffArguments);
 
@@ -1911,8 +1922,10 @@ public
     exp := stripMathEventIndex(name, exp);
     exp := match exp
       local
-        Integer i;
+        Integer i, cat_dim;
         Expression ret, ret1, ret2, arg1, arg2, arg3, diffArg1, diffArg2, diffArg3, current_grad = diffArguments.current_grad, cond1, cond2, cond, zero1, zero2, grad_x, grad_y, old_grad;
+        Expression cat_offset, cat_end;
+        list<Subscript> cat_subs;
         list<Expression> rest, diffRest;
         Type ty;
         DifferentiationType diffType;
@@ -2187,17 +2200,34 @@ public
       // d/dz cat(k, A, B, C, ...) = cat(k, dA/dz, dB/dz, dC/dz, ...)
       case Expression.CALL() guard name == "cat"
       algorithm
-        if isReverse then
-          Error.addInternalError(getInstanceName() + " failed for: " + Expression.toString(exp) + "\nReverse Mode not implemented for `cat()`.", sourceInfo());
-          fail();
-        end if;
-
         arg1 :: rest := Call.arguments(exp.call);
         diffRest := {};
-        for arg in listReverse(rest) loop
-          (ret, diffArguments) := differentiateExpression(arg, diffArguments);
-          diffRest := ret :: diffRest;
-        end for;
+        if isReverse then
+          current_grad := diffArguments.current_grad;
+          cat_dim := Expression.getInteger(arg1, true);
+          cat_offset := Expression.INTEGER(0);
+          for arg in rest loop
+            cat_end := SimplifyExp.simplify(Expression.BINARY(cat_offset, Operator.makeAdd(Type.INTEGER()),
+              Dimension.sizeExp(listGet(Type.arrayDims(Expression.typeOf(arg)), cat_dim))));
+            diffArguments.current_grad := current_grad;
+            if Type.isArray(Expression.typeOf(current_grad)) then
+              cat_subs := list(if i == cat_dim then Subscript.SLICE(Expression.makeRange(
+                SimplifyExp.simplify(Expression.BINARY(cat_offset, Operator.makeAdd(Type.INTEGER()), Expression.INTEGER(1))), NONE(), cat_end))
+                else Subscript.WHOLE() for i in 1:Type.dimensionCount(Expression.typeOf(current_grad)));
+              diffArguments.current_grad := Expression.applySubscripts(cat_subs, current_grad);
+            end if;
+            (ret, diffArguments) := differentiateExpression(arg, diffArguments);
+            diffRest := ret :: diffRest;
+            cat_offset := cat_end;
+          end for;
+          diffRest := listReverse(diffRest);
+          diffArguments.current_grad := current_grad;
+        else
+          for arg in listReverse(rest) loop
+            (ret, diffArguments) := differentiateExpression(arg, diffArguments);
+            diffRest := ret :: diffRest;
+          end for;
+        end if;
         exp.call := Call.setArguments(exp.call, arg1 :: diffRest);
       then exp;
 
@@ -3910,7 +3940,10 @@ public
           hasArrayNum := List.any(arguments, Expression.hasArrayType);
 
           numProd := Expression.MULTARY(arguments, {}, operator);
-          denomProd := Expression.MULTARY(inv_arguments, {}, operator);
+          if not listEmpty(arguments) then
+            numProd := Expression.repairOperator(numProd);
+          end if;
+          denomProd := Expression.repairOperator(Expression.MULTARY(inv_arguments, {}, operator));
 
           // Forward derivative term accumulator
           upstream := diffArguments.current_grad;
@@ -3920,10 +3953,10 @@ public
             // Remove first occurrence of f from numerator list using List.deleteMemberOnTrue
             // this may be an issue if f occurs multiple times
             arg_rest := listDelete(arguments, i);
-            e_over_f := Expression.MULTARY(arg_rest, {denomProd}, operator);
+            e_over_f := Expression.repairOperator(Expression.MULTARY(arg_rest, {denomProd}, operator));
 
             // Reverse local upstream for f: G_f = upstream .* (exp / f)
-            localUpF := Expression.MULTARY({upstream, e_over_f}, {}, mulEWOp);
+            localUpF := Expression.repairOperator(Expression.MULTARY({upstream, e_over_f}, {}, mulEWOp));
 
             // If f is scalar but numerator has arrays -> sum-reduce to scalar
             if Expression.isScalar(f) and hasArrayNum then
@@ -3945,10 +3978,10 @@ public
           for g in inv_arguments loop
             listDelete(inv_arguments, i);
             // exp / g : add one more g to denominator list
-            e_over_g := Expression.MULTARY({numProd}, g :: inv_arguments, operator);
+            e_over_g := Expression.repairOperator(Expression.MULTARY({numProd}, g :: inv_arguments, operator));
 
             // Reverse local upstream for g: G_g = - upstream .* (exp / g)
-            localUpG := Expression.negate(Expression.MULTARY({upstream, e_over_g}, {}, mulEWOp));
+            localUpG := Expression.negate(Expression.repairOperator(Expression.MULTARY({upstream, e_over_g}, {}, mulEWOp)));
 
             // If numerator has arrays -> sum-reduce scalar denominator upstream
             if hasArrayNum then
