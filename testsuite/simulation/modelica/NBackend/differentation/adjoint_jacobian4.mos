@@ -544,7 +544,7 @@ buildModel(AdjointJacobian4); getErrorString();
 // 	[JVAR] (1) Real $pDER_ODE_JAC_ADJ.v
 // ### Equation:
 // 	[ALGO] (1) ($RES_ODE_JAC_ADJ_0)
-// 	[----] $pDER_ODE_JAC_ADJ.v := $pDER_ODE_JAC_ADJ.v + 2.0*(if $SEV_0 then $pDER_ODE_JAC_ADJ.w else 0.0)*v;
+// 	[----] $pDER_ODE_JAC_ADJ.v := $pDER_ODE_JAC_ADJ.v + (if $SEV_0 then 2.0*$pDER_ODE_JAC_ADJ.w*v else 0.0);
 //
 //
 // =============================

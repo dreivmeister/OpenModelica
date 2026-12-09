@@ -890,6 +890,7 @@ public
         array<Expression> arr;
         ComponentRef d_fn;
         Boolean isReverse = isSome(diffArguments.adjoint_map);
+        Boolean grouped;
 
       // differentiation of constant expressions results in zero
       case Expression.INTEGER()   then (Expression.INTEGER(0), diffArguments);
@@ -954,29 +955,26 @@ public
       case Expression.CALL() then differentiateCall(exp, diffArguments);
 
       // Forward: (if c then a else b)' = if c then a' else b'
-      // Reverse: upstream G is only sent to taken branch:
-      //   grad_a = if c then G else 0
-      //   grad_b = if c then 0 else G
-      // Then recurse with those masked gradients.
       case Expression.IF() algorithm
         if isReverse then
-          // Keep original upstream
           current_grad := diffArguments.current_grad;
-
-          // Masked gradients
-          gradTrue  := Expression.IF(Expression.typeOf(current_grad), exp.condition, current_grad, Expression.makeZero(Expression.typeOf(current_grad)));
-          gradFalse := Expression.IF(Expression.typeOf(current_grad), exp.condition, Expression.makeZero(Expression.typeOf(current_grad)), current_grad);
-
-          // Recurse true branch
-          diffArguments.current_grad := gradTrue;
-          (elem1, diffArguments) := differentiateExpression(exp.trueBranch, diffArguments);
-
-          // Recurse false branch
-          diffArguments.current_grad := gradFalse;
-          (elem2, diffArguments) := differentiateExpression(exp.falseBranch, diffArguments);
-
-          // Restore upstream
-          diffArguments.current_grad := current_grad;
+          elem1 := exp.trueBranch;
+          elem2 := exp.falseBranch;
+          grouped := false;
+          if diffArguments.collectAdjoints and Type.isReal(exp.ty) and Type.isReal(Expression.typeOf(current_grad)) and
+             not Expression.contains(exp, isImpureCall) then
+            (elem1, elem2, diffArguments, grouped) := differentiateScalarIfAdjoint(
+              exp.condition, exp.trueBranch, exp.falseBranch, diffArguments);
+          end if;
+          if not grouped then
+            gradTrue  := Expression.IF(Expression.typeOf(current_grad), exp.condition, current_grad, Expression.makeZero(Expression.typeOf(current_grad)));
+            gradFalse := Expression.IF(Expression.typeOf(current_grad), exp.condition, Expression.makeZero(Expression.typeOf(current_grad)), current_grad);
+            diffArguments.current_grad := gradTrue;
+            (elem1, diffArguments) := differentiateExpression(exp.trueBranch, diffArguments);
+            diffArguments.current_grad := gradFalse;
+            (elem2, diffArguments) := differentiateExpression(exp.falseBranch, diffArguments);
+            diffArguments.current_grad := current_grad;
+          end if;
         else
           (elem1, diffArguments) := differentiateExpression(exp.trueBranch, diffArguments);
           (elem2, diffArguments) := differentiateExpression(exp.falseBranch, diffArguments);
@@ -1085,6 +1083,106 @@ public
       (expr, diffArguments) := differentiateExpression(expr, diffArguments);
     end if;
   end differentiateExpressionNoCollect;
+
+  function differentiateScalarIfAdjoint
+    input Expression condition;
+    input output Expression trueBranch;
+    input output Expression falseBranch;
+    input output DifferentiationArguments args;
+    output Boolean grouped = false;
+  protected
+    type AdjointTerms = list<Expression>;
+    UnorderedMap<ComponentRef, list<Expression>> outerMap, trueMap, falseMap;
+    Expression upstream = args.current_grad;
+    list<Expression> trueTerms, falseTerms;
+    ComponentRef cref;
+  algorithm
+    SOME(outerMap) := args.adjoint_map;
+    trueMap := UnorderedMap.new<AdjointTerms>(ComponentRef.hash, ComponentRef.isEqual, 4);
+    falseMap := UnorderedMap.new<AdjointTerms>(ComponentRef.hash, ComponentRef.isEqual, 4);
+
+    args.adjoint_map := SOME(trueMap);
+    (trueBranch, args) := differentiateExpression(trueBranch, args);
+    args.adjoint_map := SOME(falseMap);
+    args.current_grad := upstream;
+    (falseBranch, args) := differentiateExpression(falseBranch, args);
+    args.adjoint_map := SOME(outerMap);
+    args.current_grad := upstream;
+
+    if not scalarAdjointTerms(trueMap) or not scalarAdjointTerms(falseMap) then
+      return;
+    end if;
+
+    // Keep the local derivative under its branch guard, not the incoming seed alone.
+    for entry in UnorderedMap.toList(trueMap) loop
+      (cref, trueTerms) := entry;
+      falseTerms := UnorderedMap.getOrDefault(cref, falseMap, {});
+      addConditionalAdjoint(cref, condition, trueTerms, falseTerms, outerMap);
+    end for;
+    for entry in UnorderedMap.toList(falseMap) loop
+      (cref, falseTerms) := entry;
+      if not UnorderedMap.contains(cref, trueMap) then
+        addConditionalAdjoint(cref, condition, {}, falseTerms, outerMap);
+      end if;
+    end for;
+    grouped := true;
+  end differentiateScalarIfAdjoint;
+
+  function scalarAdjointTerms
+    input UnorderedMap<ComponentRef, list<Expression>> terms;
+    output Boolean scalar = true;
+  protected
+    ComponentRef cref;
+    list<Expression> values;
+  algorithm
+    for entry in UnorderedMap.toList(terms) loop
+      (cref, values) := entry;
+      if not Type.isReal(ComponentRef.getSubscriptedType(cref, true)) then
+        scalar := false;
+        return;
+      end if;
+      for value in values loop
+        if not Type.isReal(Expression.typeOf(value)) then
+          scalar := false;
+          return;
+        end if;
+      end for;
+    end for;
+  end scalarAdjointTerms;
+
+  function addConditionalAdjoint
+    input ComponentRef cref;
+    input Expression condition;
+    input list<Expression> trueTerms;
+    input list<Expression> falseTerms;
+    input UnorderedMap<ComponentRef, list<Expression>> adjoints;
+  protected
+    Expression grad;
+  algorithm
+    grad := Expression.IF(Type.REAL(), condition, sumScalarAdjointTerms(trueTerms), sumScalarAdjointTerms(falseTerms));
+    UnorderedMap.add(cref, grad :: UnorderedMap.getOrDefault(cref, adjoints, {}), adjoints);
+  end addConditionalAdjoint;
+
+  function sumScalarAdjointTerms
+    input list<Expression> terms;
+    output Expression sum;
+  algorithm
+    sum := match terms
+      case {} then Expression.REAL(0.0);
+      case {sum} then sum;
+      else Expression.MULTARY(terms, {}, Operator.makeAdd(Type.REAL()));
+    end match;
+  end sumScalarAdjointTerms;
+
+  function isImpureCall
+    input Expression exp;
+    output Boolean b;
+  algorithm
+    b := match exp
+      case Expression.CALL() then Call.isImpure(exp.call);
+      else false;
+    end match;
+  end isImpureCall;
 
   function differentiateComponentRef
     input output Expression exp "Has to be Expression.CREF()";

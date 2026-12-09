@@ -28,6 +28,7 @@ arrayAdjointGradient.mos \
 arrayDivisionAdjoint.mos \
 adjointNestedDivision.mos \
 genericAdjointSlice.mos \
+adjointGenericCall.mos \
 symbolicJacobianEntries.mos \
 derSeedJacobian.mos \
 tupleAssignmentDerivative.mos \
@@ -40,6 +41,7 @@ higherFunctionDerivative.mos \
 recordCallAdjoint.mos \
 recordEquationAdjoint.mos \
 scalarCallAdjoint.mos \
+conditionalAdjoint.mos \
 reductionAdjointScope.mos \
 
 # test that currently fail. Move up when fixed.

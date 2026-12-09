@@ -94,6 +94,8 @@ protected
   import Coloring;
 
   // Util imports
+  import Config;
+  import ErrorExt;
   import StringUtil;
   import PointerWeak;
   import UnorderedMap;
@@ -905,10 +907,26 @@ protected
     ComponentRef base = ComponentRef.stripSubscriptsAll(cref);
     list<Subscript> subs = ComponentRef.subscriptsAllFlat(cref);
     list<Expression> terms, baseTerms;
+    list<ComponentRef> elements;
   algorithm
     if Type.isArray(ty) then
+      elements := listReverse(ComponentRef.scalarizeAll(cref, false));
+      if listEmpty(subs) and not listEmpty(elements) and Type.isReal(Type.arrayElementType(ty)) then
+        terms := UnorderedMap.getOrDefault(cref, adjoint_map, {});
+        () := match terms
+          local Expression candidate;
+          case {candidate as Expression.CREF()} guard Type.isEqual(ty, Expression.typeOf(candidate)) and
+              not ComponentRef.hasSubscripts(candidate.cref) and
+              not List.any(elements, function UnorderedMap.contains(map = adjoint_map))
+          algorithm
+            rhs := candidate;
+            return;
+          then ();
+          else ();
+        end match;
+      end if;
       rhs := Differentiate.makeShapedArray(ty, list(buildAdjointMapRhs(c, adjoint_map)
-        for c in listReverse(ComponentRef.scalarizeAll(cref, false))));
+        for c in elements));
     else
       terms := UnorderedMap.getOrDefault(cref, adjoint_map, {});
       if not listEmpty(subs) then
@@ -1139,6 +1157,7 @@ protected
     input String contextName;
     input VariablePointers seedCandidates "for algebraic loop x-inputs";
     input list<Pointer<Variable>> tmpVarCandidates "base tmp variables to also include in diff_map_x for algebraic loops";
+    input Boolean allowGeneric = false;
     output list<StrongComponent> adjointComps = {};
     output list<Pointer<Variable>> newTmpVars = {};
   protected
@@ -1531,7 +1550,8 @@ protected
 
       case StrongComponent.GENERIC_COMPONENT() algorithm
         eq := Pointer.access(Slice.getT(c_noalias.eqn));
-        adjointComps := generateAdjointForComponent(eq, c_noalias, diff_map, funcMap, scalarized, init, idx, contextName);
+        adjointComps := generateAdjointForComponent(eq, c_noalias, diff_map, funcMap, scalarized, init, idx, contextName,
+          allowGeneric);
       then ();
 
       else algorithm
@@ -1601,6 +1621,7 @@ protected
     input Boolean init;
     input Pointer<Integer> idx;
     input String contextName;
+    input Boolean allowGeneric = false;
     output list<StrongComponent> adjointComps = {};
   protected
     UnorderedMap<ComponentRef, AdjointTermList> fresh_adjoint_map;
@@ -1609,7 +1630,6 @@ protected
     list<Equation> equations;
     Pointer<Equation> eqPtr;
     list<Slice<VariablePointer>> adjVarSlices;
-    ComponentRef adjVarCref;
   algorithm
     // Build fresh adjoint_map and diff arguments
     fresh_adjoint_map := UnorderedMap.new<AdjointTermList>(ComponentRef.hash, ComponentRef.isEqual, 16);
@@ -1637,20 +1657,17 @@ protected
     end for;
     adjStmts := listReverse(adjStmts);
 
+    if allowGeneric and not scalarized and not Flags.getConfigBool(Flags.RESIZABLE_ARRAYS) then
+      adjointComps := tryGenericAdjoint(eq, originalComp, adjStmts, diffArgs, idx, contextName);
+      if not listEmpty(adjointComps) then return; end if;
+    end if;
+
     if not listEmpty(adjStmts) then
       eqPtr := Equation.makeAlgorithm(adjStmts, init);
       Equation.createName(eqPtr, idx, contextName);
 
       // Collect variable slices from statements (handles ASSIGNMENT, FOR, and IF nesting)
       adjVarSlices := listReverse(collectAdjointVarSlices(adjStmts, {}));
-
-      // Determine the adjoint var cref for the component wrapper
-      adjVarCref := match originalComp
-        case StrongComponent.SLICED_COMPONENT() then originalComp.var_cref;
-        case StrongComponent.RESIZABLE_COMPONENT() then originalComp.var_cref;
-        case StrongComponent.GENERIC_COMPONENT() then originalComp.var_cref;
-        else ComponentRef.EMPTY();
-      end match;
 
       adjointComps := {StrongComponent.MULTI_COMPONENT(
         vars   = adjVarSlices,
@@ -1659,6 +1676,63 @@ protected
       )};
     end if;
   end generateAdjointForComponent;
+
+  function tryGenericAdjoint
+    input Equation eq;
+    input StrongComponent originalComp;
+    input list<Statement> scalarStmts;
+    input Differentiate.DifferentiationArguments diffArgs;
+    input Pointer<Integer> idx;
+    input String contextName;
+    output list<StrongComponent> comps;
+  protected
+    Equation body, selected;
+    StrongComponent genericComp;
+    Iterator iter;
+    list<Integer> indices, sizes;
+    Statement stmt;
+    list<Statement> stmts;
+    Expression lhs, rhs, selectedLhs, selectedRhs;
+    ComponentRef cref;
+    Pointer<Variable> varPtr;
+    Pointer<Equation> eqPtr;
+    Differentiate.DifferentiationArguments trialArgs;
+    UnorderedMap<ComponentRef, Expression> replacements;
+  algorithm
+    ErrorExt.setCheckpoint(getInstanceName());
+    comps := matchcontinue (eq, originalComp)
+      case (Equation.FOR_EQUATION(iter = iter, body = {body as Equation.SCALAR_EQUATION()}),
+            genericComp as StrongComponent.GENERIC_COMPONENT())
+        guard not listEmpty(genericComp.eqn.indices) and not List.hasOneElement(genericComp.eqn.indices) and
+          listLength(genericComp.eqn.indices) == listLength(scalarStmts)
+        algorithm
+          trialArgs := diffArgs;
+          trialArgs.funcMap := UnorderedMap.copy(diffArgs.funcMap);
+          trialArgs.adjoint_map := SOME(UnorderedMap.new<AdjointTermList>(ComponentRef.hash, ComponentRef.isEqual));
+          (_, {Statement.ASSIGNMENT(lhs = lhs as Expression.CREF(cref = cref), rhs = rhs, ty = Type.REAL())}) :=
+            Differentiate.differentiateEquationAdjoint(body, trialArgs);
+
+          eqPtr := Pointer.create(Equation.makeAssignmentEqn(lhs, rhs, iter, Equation.getAttributes(body)));
+          sizes := Equation.sizes(eqPtr, false);
+          indices := listReverse(genericComp.eqn.indices);
+          stmts := scalarStmts;
+          // Verify the indexed assignment against the existing reverse sweep, including aliasing between subscripts.
+          for i in indices loop
+            stmt :: stmts := stmts;
+            Statement.ASSIGNMENT(lhs = lhs, rhs = rhs, ty = Type.REAL()) := stmt;
+            replacements := UnorderedMap.new<Expression>(ComponentRef.hash, ComponentRef.isEqual);
+            (selected, _) := Equation.singleSlice(eqPtr, i, sizes, ComponentRef.EMPTY(), replacements, trialArgs.funcMap);
+            Equation.SCALAR_EQUATION(lhs = selectedLhs, rhs = selectedRhs) := selected;
+            true := Expression.isEqual(lhs, selectedLhs) and Expression.isEqual(rhs, selectedRhs);
+          end for;
+
+          varPtr := BVariable.getVarPointer(cref, sourceInfo());
+          Equation.createName(eqPtr, idx, contextName);
+        then {StrongComponent.GENERIC_COMPONENT(cref, Slice.SLICE(varPtr, {}), Slice.SLICE(eqPtr, indices))};
+      else {};
+    end matchcontinue;
+    ErrorExt.rollBack(getInstanceName());
+  end tryGenericAdjoint;
 
   function collectAdjointVarSlices
     "Recursively collect variable pointer slices from adjoint statements.
@@ -1783,7 +1857,8 @@ protected
     // and prepend to the unified list.
     for comp in primalComps loop
       (compAdjComps, compNewVars) := generateAdjointComponent(
-        comp, diff_map, funcMap, seedCandidates.scalarized, staticAsContinuous, idx, newName, seedCandidates, baseTmpVarCandidates);
+        comp, diff_map, funcMap, seedCandidates.scalarized, staticAsContinuous, idx, newName, seedCandidates, baseTmpVarCandidates,
+        allowGeneric = jacType == JacobianType.ODE and Config.simCodeTarget() == "C");
 
       // Prepend adjoint components (already in correct order from generateAdjointComponent)
       // only more than one if the original component was an algebraic loop

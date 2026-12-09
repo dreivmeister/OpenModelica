@@ -350,8 +350,11 @@ int dassl_initial(DATA* data, threadData_t *threadData,
       dasslData->jacobianFunction = jacA_numColored;
       break;
     case COLOREDSYMJAC:
-    case COLOREDSYMJACADJ:
       data->simulationInfo->jacobianEvals = jacobian->sparsePattern->maxColors;
+      dasslData->jacobianFunction = jacA_symColored;
+      break;
+    case COLOREDSYMJACADJ:
+      data->simulationInfo->jacobianEvals = jacobian->sparsePatternT->maxColors;
       dasslData->jacobianFunction = jacA_symColored;
       break;
     case BICOLOREDSYMJAC: {
@@ -381,25 +384,30 @@ int dassl_initial(DATA* data, threadData_t *threadData,
  * initSymbolicOdeJacobian(), because the sparse patterns and their colorings
  * are constructed at runtime, not emitted as final color arrays by codegen. */
 {
-  JACOBIAN *jacForColorCount = jacobian;
   int columnColors = -1;
   int rowColors = -1;
+  int totalColors = -1;
 
+  if ((dasslData->dasslJacobian == COLOREDSYMJAC ||
+       dasslData->dasslJacobian == COLOREDNUMJAC ||
+       dasslData->dasslJacobian == BICOLOREDSYMJAC) && jacobian->sparsePattern) {
+    columnColors = jacobian->sparsePattern->maxColors;
+  }
+  if ((dasslData->dasslJacobian == COLOREDSYMJACADJ ||
+       dasslData->dasslJacobian == BICOLOREDSYMJAC) && jacobian->sparsePatternT) {
+    rowColors = jacobian->sparsePatternT->maxColors;
+  }
   if (dasslData->dasslJacobian == BICOLOREDSYMJAC) {
-    jacForColorCount = &(data->simulationInfo->analyticJacobians[data->callback->INDEX_JAC_A]);
-  }
-
-  if (jacForColorCount && jacForColorCount->sparsePattern) {
-    columnColors = jacForColorCount->sparsePattern->maxColors;
-  }
-  if (jacForColorCount && jacForColorCount->sparsePatternT) {
-    rowColors = jacForColorCount->sparsePatternT->maxColors;
+    if (columnColors >= 0 && rowColors >= 0) totalColors = columnColors + rowColors;
+  } else if (columnColors >= 0) {
+    totalColors = columnColors;
+  } else if (rowColors >= 0) {
+    totalColors = rowColors;
   }
 
   infoStreamPrint(OMC_LOG_SOLVER, 0,
-    "OMC_JAC_COLOR_COUNTS columns=%d rows=%d total=%d",
-    columnColors, rowColors,
-    (columnColors >= 0 && rowColors >= 0) ? columnColors + rowColors : -1);
+    "OMC_JAC_COLOR_COUNTS columns=%d rows=%d total=%d method=%s",
+    columnColors, rowColors, totalColors, JACOBIAN_METHOD_NAME[dasslData->dasslJacobian]);
 }
 
   /* if FLAG_NO_ROOTFINDING is set, choose dassl with out internal root finding */

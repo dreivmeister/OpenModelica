@@ -28,6 +28,10 @@ setCommandLineOptions("--newBackend --generateDynamicJacobian=bidirectional --te
 buildModel(NBArrayAdjointScalarRows, stopTime=0.01, fileNamePrefix="arrayAdjointScalar"); getErrorString();
 setParameterValue(NBArrayAdjointScalarRows, scalarResiduals, false); getErrorString();
 buildModel(NBArrayAdjointScalarRows, stopTime=0.01, fileNamePrefix="arrayAdjointVector"); getErrorString();
+// The pullback consumes the existing whole temporary, not an array of its elements.
+if getEnvironmentVar("OPENMODELICA_TEST_SIMCODETARGET") == "wasm-jit" then true else
+  regexBool(readFile("arrayAdjointScalar_12jac.c"),
+    "\\$pDER_ODE_JAC_ADJ\\.x := \\$pDER_ODE_JAC_ADJ\\.x - \\$pDER_ODE_JAC_ADJ\\.\\$TMP_[0-9]+;");
 
 echo(false);
 ok := true;
@@ -56,6 +60,7 @@ regexBool(readFile("arrayAdjointScalarRows_check.log"), "^true");
 // ""
 // {"arrayAdjointVector", "arrayAdjointVector_init.xml"}
 // ""
+// true
 // true
 // true
 // ""

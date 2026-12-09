@@ -1,0 +1,43 @@
+// name: adjointGenericCall
+// keywords: NewBackend, differentiation, jacobian, adjoint, generic
+// status: correct
+
+loadString("
+model NBAdjointGenericCall
+  parameter Integer N=64;
+  Real x[N](each start=1, each fixed=true);
+  Real p[N], dp[N];
+equation
+  p[1]+0.1*dp[1]=2*x[1];
+  for i in 2:N loop
+    p[i]=x[i]^2;
+  end for;
+  for i in 1:N loop
+    dp[i]=p[i]^2;
+    der(x[i])=-dp[i];
+  end for;
+end NBAdjointGenericCall;
+"); getErrorString();
+
+// The boundary loop leaves a fixed-size generic slice for dp[2:N].
+// wasm-jit does not generate a Jacobian C file.
+setCommandLineOptions("--newBackend --generateDynamicJacobian=symbolicadjoint" +
+  (if getEnvironmentVar("OPENMODELICA_TEST_SIMCODETARGET") == "wasm-jit" then " --simCodeTarget=C" else "")); getErrorString();
+buildModel(NBAdjointGenericCall, stopTime=0.01); getErrorString();
+echo(false);
+jacCode := readFile("NBAdjointGenericCall_12jac.c");
+echo(true);
+regexBool(jacCode, "void genericCall_jac_[A-Za-z0-9_]*ADJ_[0-9]+\\(");
+regexBool(jacCode, "genericCall_jac_[A-Za-z0-9_]*ADJ_[0-9]+\\(data, threadData, jacobian, equationIndexes, idx_lst\\[i\\]\\)");
+
+// Result:
+// true
+// ""
+// true
+// ""
+// {"NBAdjointGenericCall", "NBAdjointGenericCall_init.xml"}
+// ""
+// true
+// true
+// true
+// endResult
