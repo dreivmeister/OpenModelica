@@ -32,6 +32,18 @@ package GenericSingletonArray
       sources[i].m_flow_in_internal = time + i + 0.01*sinks[i].port.m_flow^2;
     end for;
   end Test;
+
+  model AdjointTest
+    Source sources[5];
+    Sink sinks[5];
+    Real x(start=1, fixed=true);
+  equation
+    for i in 1:5 loop
+      connect(sources[i].ports[1], sinks[i].port);
+      sources[i].m_flow_in_internal = x + i + 0.01*sinks[i].port.m_flow^2;
+    end for;
+    der(x) = -sum(sinks.port.m_flow);
+  end AdjointTest;
 end GenericSingletonArray;
 "); getErrorString();
 
@@ -44,6 +56,11 @@ setCommandLineOptions("--generateDynamicJacobian=numeric"); getErrorString();
 simulate(GenericSingletonArray.Test, stopTime=0, numberOfIntervals=10, fileNamePrefix="genericSingletonNumeric"); getErrorString();
 abs(val(sources.ports.m_flow[1,1], 0) + val(sources.m_flow_in_internal[1], 0)) < 1e-6;
 abs(val(sinks.port.m_flow[5], 0) - (1 - sqrt(1 - 0.04*5))/0.02) < 1e-6;
+
+setCommandLineOptions("--generateDynamicJacobian=symbolicadjoint"); getErrorString();
+buildModel(GenericSingletonArray.AdjointTest, fileNamePrefix="genericSingletonAdjoint"); getErrorString();
+setCommandLineOptions("--generateDynamicJacobian=bidirectional"); getErrorString();
+buildModel(GenericSingletonArray.AdjointTest, fileNamePrefix="genericSingletonBidirectional"); getErrorString();
 
 // Result:
 // true
@@ -72,4 +89,12 @@ abs(val(sinks.port.m_flow[5], 0) - (1 - sqrt(1 - 0.04*5))/0.02) < 1e-6;
 // ""
 // true
 // true
+// true
+// ""
+// {"genericSingletonAdjoint", "genericSingletonAdjoint_init.xml"}
+// ""
+// true
+// ""
+// {"genericSingletonBidirectional", "genericSingletonBidirectional_init.xml"}
+// ""
 // endResult

@@ -510,6 +510,10 @@ public
 
           // Set seed in diffArguments and differentiate RHS
           diffArguments.current_grad := Expression.fromCref(seedCref);
+          if not Type.isArray(Expression.typeOf(eq.rhs)) and Expression.hasArrayType(diffArguments.current_grad)
+              and Type.sizeOf(Expression.typeOf(diffArguments.current_grad)) == 1 then
+            diffArguments.current_grad := typeSumCall(diffArguments.current_grad);
+          end if;
           diffArguments.collectAdjoints := true;
           (_, diffArguments) := differentiateExpression(eq.rhs, diffArguments);
 
