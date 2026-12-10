@@ -1051,6 +1051,7 @@ end SparsityRow;
       Option<JacobianMatrix> continuousPartialDerivatives;
       Option<JacobianMatrix> initialPartialDerivatives;
       Option<JacobianMatrix> adjointPartialDerivatives;
+      Option<JacobianMatrix> initialAdjointPartialDerivatives;
       FmiDiscreteStates fmiDiscreteStates;
       FmiInitialUnknowns fmiInitialUnknowns;
       list<FmiArray> fmiArrays;

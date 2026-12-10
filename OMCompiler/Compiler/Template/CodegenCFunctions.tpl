@@ -5320,9 +5320,9 @@ template jacCrefs(ComponentRef cr, Context context, Integer ix, Text &sub)
 ::=
  match context
    case JACOBIAN_CONTEXT(name=jacName, jacHT=SOME(jacHT)) then
-     let resultField = if boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ")) then "resultVarsAdj" else "resultVars"
-     let tmpField = if boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ")) then "tmpVarsAdj" else "tmpVars"
-     let seedField = if boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ")) then "seedVarsAdj" else "seedVars"
+      let resultField = if boolOr(stringEq(jacName, "FMIDERINITADJ"), boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ"))) then "resultVarsAdj" else "resultVars"
+      let tmpField = if boolOr(stringEq(jacName, "FMIDERINITADJ"), boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ"))) then "tmpVarsAdj" else "tmpVars"
+      let seedField = if boolOr(stringEq(jacName, "FMIDERINITADJ"), boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ"))) then "seedVarsAdj" else "seedVars"
      match simVarFromHT(cr, jacHT)
      case v as SIMVAR(varKind=BackendDAE.JAC_VAR()) then
        if stringEq(sub, "") then 'jacobian-><%resultField%>[<%jacobianVarIndex(v, context)%>]<%crefCCommentWithVariability(v)%>'
@@ -5464,11 +5464,11 @@ end crefToCStr;
 
 template parentJacobianField(Context context, SimVar v, String forwardField, String adjointField)
 ::=
-  match context
-  case JACOBIAN_CONTEXT(name=jacName) then
-    if boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ")) then adjointField else forwardField
-  else match v
-    case SIMVAR(matrixName=SOME(name)) then if SimCodeCodegenUtil.isAdjointJacobian(name) then adjointField else forwardField
+  match v
+  case SIMVAR(matrixName=SOME(name)) then if SimCodeCodegenUtil.isAdjointJacobian(name) then adjointField else forwardField
+  else match context
+    case JACOBIAN_CONTEXT(name=jacName) then
+      if boolOr(stringEq(jacName, "FMIDERINITADJ"), boolOr(stringEq(jacName, "FMIDERADJ"), stringEq(jacName, "ADJ"))) then adjointField else forwardField
     else forwardField
 end parentJacobianField;
 

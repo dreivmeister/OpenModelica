@@ -419,6 +419,7 @@ protected
   Option<NBackendDAE.BackendDAE> fmiForwardBackendJacobian;
   Option<SimCode.JacobianMatrix> fmiForwardJacobian;
   Option<SimCode.JacobianMatrix> fmiAdjointJacobian;
+  Option<SimCode.JacobianMatrix> fmiInitialAdjointJacobian;
   list<SimCode.JacobianMatrix> fmiAdjointJacobians;
 algorithm
   numCheckpoints := ErrorExt.getNumCheckpoints();
@@ -437,11 +438,18 @@ algorithm
             (simCode, simCodeIndices) := NSimCode.SimCode.addJacobian(
               Util.getOption(fmiForwardBackendJacobian), simCode, simCodeIndices);
           end if;
+          fmiAdjointBackendJacobian := NBJacobian.fmiAdjoint(bdae);
+          if isSome(fmiAdjointBackendJacobian) then
+            (simCode, simCodeIndices) := NSimCode.SimCode.addJacobian(
+              Util.getOption(fmiAdjointBackendJacobian), simCode, simCodeIndices);
+          end if;
         end if;
-        fmiAdjointBackendJacobian := NBJacobian.fmiAdjoint(bdae);
-        if isSome(fmiAdjointBackendJacobian) then
-          (simCode, simCodeIndices) := NSimCode.SimCode.addJacobian(
-            Util.getOption(fmiAdjointBackendJacobian), simCode, simCodeIndices);
+        if FMI.getFMIVersionString() == "3.0" then
+          fmiAdjointBackendJacobian := NBJacobian.fmiInitialization(bdae);
+          if isSome(fmiAdjointBackendJacobian) then
+            (simCode, simCodeIndices) := NSimCode.SimCode.addJacobian(
+              Util.getOption(fmiAdjointBackendJacobian), simCode, simCodeIndices);
+          end if;
         end if;
       then ();
       else ();
@@ -482,15 +490,17 @@ algorithm
         fmiAdjointJacobians := list(jac for jac guard(jac.matrixName == "FMIDERADJ") in oldSimCode.jacobianMatrices);
         fmiAdjointJacobian := if listEmpty(fmiAdjointJacobians) then NONE() else SOME(listHead(fmiAdjointJacobians));
         fmiForwardJacobian := NONE();
+        fmiInitialAdjointJacobian := NONE();
         for jac in oldSimCode.jacobianMatrices loop
           if jac.matrixName == "FMIDER" then
             fmiForwardJacobian := SOME(jac);
-            break;
+          elseif jac.matrixName == "FMIDERINITADJ" then
+            fmiInitialAdjointJacobian := SOME(jac);
           end if;
         end for;
         // Minimal ModelStructure (state derivatives + outputs) so an FMI master
         // can drive Model Exchange integration. TODO: add dependencies.
-        oldSimCode.modelStructure := SimCodeUtil.createMinimalFMIModelStructure(oldSimCode.modelInfo, fmiAdjointJacobian, fmiForwardJacobian);
+        oldSimCode.modelStructure := SimCodeUtil.createMinimalFMIModelStructure(oldSimCode.modelInfo, fmiAdjointJacobian, fmiForwardJacobian, fmiInitialAdjointJacobian);
         //oldSimCode.modelStructure := SimCodeUtil.createMinimalFMIModelStructure(oldSimCode.modelInfo);
         callTargetTemplatesFMU(oldSimCode, Config.simCodeTarget(), FMI.getFMIVersionString(), fmuType, SymbolTable.getAbsyn());
       then ();
