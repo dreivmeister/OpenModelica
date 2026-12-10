@@ -1,0 +1,75 @@
+// name: genericSingletonArray
+// keywords: NewBackend generic singleton array assignment
+// status: correct
+// cflags: --newBackend --simCodeScalarize=false
+
+loadString("
+package GenericSingletonArray
+  connector Port
+    flow Real m_flow;
+    Real p;
+  end Port;
+
+  model Source
+    Port ports[1];
+    Real m_flow_in_internal;
+  equation
+    sum(ports.m_flow) = -m_flow_in_internal;
+  end Source;
+
+  model Sink
+    Port port;
+  equation
+    port.p = 0;
+  end Sink;
+
+  model Test
+    Source sources[5];
+    Sink sinks[5];
+  equation
+    for i in 1:5 loop
+      connect(sources[i].ports[1], sinks[i].port);
+      sources[i].m_flow_in_internal = time + i + 0.01*sinks[i].port.m_flow^2;
+    end for;
+  end Test;
+end GenericSingletonArray;
+"); getErrorString();
+
+setCommandLineOptions("--generateDynamicJacobian=symbolic"); getErrorString();
+simulate(GenericSingletonArray.Test, stopTime=0, numberOfIntervals=10, fileNamePrefix="genericSingletonSymbolic"); getErrorString();
+abs(val(sources.ports.m_flow[1,1], 0) + val(sources.m_flow_in_internal[1], 0)) < 1e-6;
+abs(val(sinks.port.m_flow[5], 0) - (1 - sqrt(1 - 0.04*5))/0.02) < 1e-6;
+
+setCommandLineOptions("--generateDynamicJacobian=numeric"); getErrorString();
+simulate(GenericSingletonArray.Test, stopTime=0, numberOfIntervals=10, fileNamePrefix="genericSingletonNumeric"); getErrorString();
+abs(val(sources.ports.m_flow[1,1], 0) + val(sources.m_flow_in_internal[1], 0)) < 1e-6;
+abs(val(sinks.port.m_flow[5], 0) - (1 - sqrt(1 - 0.04*5))/0.02) < 1e-6;
+
+// Result:
+// true
+// ""
+// true
+// ""
+// record SimulationResult
+//     resultFile = "genericSingletonSymbolic_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.0, numberOfIntervals = 10, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'genericSingletonSymbolic', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// true
+// true
+// true
+// ""
+// record SimulationResult
+//     resultFile = "genericSingletonNumeric_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.0, numberOfIntervals = 10, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'genericSingletonNumeric', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// true
+// true
+// endResult

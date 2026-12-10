@@ -154,6 +154,8 @@ public
     call := match eqn
       local
         list<SimIterator> iters;
+        Expression lhs, rhs;
+        Type lhs_ty;
 
       case Equation.FOR_EQUATION(body = {body as Equation.IF_EQUATION()}) algorithm
         iters := SimIterator.fromIterator(eqn.iter);
@@ -173,11 +175,17 @@ public
 
       case Equation.FOR_EQUATION(body = {body}) algorithm
         iters := SimIterator.fromIterator(eqn.iter);
+        lhs := Util.getOption(Equation.getLHS(body));
+        rhs := Util.getOption(Equation.getRHS(body));
+        lhs_ty := Expression.typeOf(lhs);
+        if Type.isArray(lhs_ty) and not Type.isArray(Expression.typeOf(rhs)) and Type.sizeOf(lhs_ty) == 1 then
+          rhs := Expression.fillType(lhs_ty, rhs);
+        end if;
       then SINGLE_GENERIC_CALL(
           index     = index,
           iters     = iters,
-          lhs       = Util.getOption(Equation.getLHS(body)),
-          rhs       = Util.getOption(Equation.getRHS(body)),
+          lhs       = lhs,
+          rhs       = rhs,
           resizable = resizable);
 
       else algorithm
