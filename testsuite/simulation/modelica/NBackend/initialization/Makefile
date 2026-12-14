@@ -1,6 +1,7 @@
 TEST = ../../../../rtest -v
 
 TESTFILES = \
+partialFixedArray.mos \
 startCycleJacobian.mos \
 impureParameterBinding.mos \
 attributeInitParameter.mos \
@@ -8,6 +9,7 @@ whenAlgorithmArray.mos \
 whenAlgorithmPre.mos \
 whenAlgorithmPreCondition.mos \
 experimental_initialSimplified.mos \
+initialSimplifiedBranchSizes.mos \
 discreteCallArgument.mos \
 functionOutputStart.mos \
 whenTupleInit.mos \

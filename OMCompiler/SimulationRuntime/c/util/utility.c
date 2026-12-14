@@ -30,12 +30,7 @@
 #include "utility.h"
 #include "omc_init.h"
 #include "modelica_string.h"
-#if defined(OMC_METAMODELICA_RUNTIME)
-/* The string vocabulary of this runtime; util/omc_string.h stands down here. */
-#include "../meta/meta_modelica_string.h"
-#else
 #include "omc_box.h"
-#endif
 #include "omc_file.h"
 #include "omc_strdup.h"
 #include "../simulation_data.h"
@@ -46,6 +41,9 @@
 #include <float.h>
 #include <limits.h>
 #include <limits.h>
+#if !defined(_MSC_VER)
+#include <strings.h>
+#endif
 
 modelica_real real_int_pow(threadData_t *threadData, modelica_real base, modelica_integer n)
 {
@@ -162,7 +160,7 @@ extern int OpenModelica_regex(const char* str, const char* re, int maxn, int ext
 void OpenModelica_updateUriMapping(threadData_t *threadData, void *namesAndDirs)
 {
   int i;
-  threadData->localRoots[LOCAL_ROOT_URI_LOOKUP] = namesAndDirs; /* This should keep the names from being garbage collected */
+  threadData->uriLookup = namesAndDirs;
 }
 
 #include <sys/stat.h>
@@ -301,15 +299,9 @@ static modelica_string uriToFilenameRegularPaths(modelica_string uri_om, const c
    omc hands over from its symbol table, or the literal the code generator bakes
    into a simulation. Both are an array box, and differ only in where its length
    comes from. */
-#if defined(OMC_METAMODELICA_RUNTIME)
-#define OMC_URI_TABLE_LEN(X)   MMC_HDRSLOTS(MMC_GETHDR(X))
-#define OMC_URI_TABLE_DATA(X)  ((void**) MMC_STRUCTDATA(X))
-#define OMC_URI_NAME_DATA(X)   MMC_STRINGDATA(X)
-#else
 #define OMC_URI_TABLE_LEN(X)   OMC_BOX_ARRAY_LEN(X)
 #define OMC_URI_TABLE_DATA(X)  (&OMC_BOX_FIELD((X), 1))
 #define OMC_URI_NAME_DATA(X)   omc_string_data((modelica_string)(X))
-#endif
 
 static int findString(const void *name, const void *entry)
 {
@@ -384,7 +376,7 @@ extern modelica_string OpenModelica_uriToFilename_impl(threadData_t *threadData,
       omc_assert(threadData, omc_dummyFileInfo, "Malformed URI (couldn't get a class name): %s", omc_string_data(uri_om));
       OMC_THROW();
     }
-    dir = lookupDirectoryFromName(buf, threadData->localRoots[LOCAL_ROOT_URI_LOOKUP]);
+    dir = lookupDirectoryFromName(buf, threadData->uriLookup);
     if (dir==NULL || omc_string_len(dir)==0) {
       omc_assert(threadData, omc_dummyFileInfo, "Failed to lookup URI (is the package loaded?) %s", omc_string_data(uri_om));
       OMC_THROW();
@@ -469,5 +461,5 @@ modelica_real realMaxLit(void)
 
 modelica_integer intMaxLit(void)
 {
-  return LONG_MAX / 2;
+  return INT_MAX;
 }

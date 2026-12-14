@@ -31,7 +31,7 @@ unsafe extern "C" {
     static omc_fmu3_arrayLengths: [u32; 1];
     fn omc_fmu_setupDataStruc(data: *mut DATA, thread_data: *mut threadData_t);
 
-    // util/omc_fmu_init.h: resources/<prefix>_init.bin of an FMU 2.0 or 3.0.
+    // util/omc_fmu_init.h: resources/<prefix>_init.bin of the FMU.
     fn omc_fmu_init_load(model_data: *const MODEL_DATA) -> *mut c_void;
     fn omc_fmu_init_error(init: *const c_void) -> *const c_char;
     fn omc_fmu_init_free(init: *mut c_void);
@@ -47,7 +47,7 @@ unsafe extern "C" {
     fn omc_terminate_simulation();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 unsafe extern "C" {
     static mmc_thread_data_key: libc::pthread_key_t;
 }
@@ -219,7 +219,7 @@ impl Native {
     fn bind(&self) {
         unsafe { CURRENT = &self.logger };
         openmodelica_fmi3_wasm::restore_logging(&self.log.borrow());
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         unsafe {
             libc::pthread_setspecific(mmc_thread_data_key, self.thread_data as *const c_void)
         };
@@ -327,8 +327,8 @@ impl Native {
     }
 }
 
-/// `<fmu>/resources` for an importer that names no resource location, which FMI
-/// 1.0 Model Exchange cannot: this binary is `<fmu>/binaries/<platform>/<model>`.
+/// `<fmu>/resources` for an importer that names no resource location: this
+/// binary is `<fmu>/binaries/<platform>/<model>`.
 fn library_resources() -> Option<CString> {
     let lib = library_path()?;
     let fmu = lib.parent()?.parent()?.parent()?;
@@ -342,6 +342,12 @@ fn library_path() -> Option<std::path::PathBuf> {
         return None;
     }
     Some(unsafe { CStr::from_ptr(info.dli_fname) }.to_str().ok()?.into())
+}
+
+/// A wasm FMU's resources are the component's preopened root.
+#[cfg(target_os = "wasi")]
+fn library_path() -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(windows)]
@@ -371,12 +377,9 @@ fn library_path() -> Option<std::path::PathBuf> {
 
 fn release(data: *mut DATA, thread_data: *mut threadData_t) {
     crate::fmi::deInitializeDataStruc(data);
-    // `_init.bin` (FMI 2.0, 3.0) allocates the variable infos; the generated
-    // `read_input_fmu` of FMI 1.0 points them at literals.
+    // `_init.bin` allocates the variable infos.
     unsafe {
-        if (*(*data).callback).read_input_fmu.is_none() {
-            crate::data::free_var_infos(&mut *(*data).modelData);
-        }
+        crate::data::free_var_infos(&mut *(*data).modelData);
     }
     crate::data::free_data_struc(data, thread_data);
 }
@@ -432,8 +435,8 @@ fn build(resources: Option<&CString>, kind: Kind, token: Option<&str>, fmi3: boo
         (*data).modelData = calloc::<MODEL_DATA>(1);
         (*data).simulationInfo = calloc::<SIMULATION_INFO>(1);
         let td = libc::calloc(1, omc_fmu_threadDataSize) as *mut threadData_t;
-        (*td).localRoots[LOCAL_ROOT_SIMULATION_DATA] = data as *mut c_void;
-        #[cfg(unix)]
+        (*td).simulationData = data as *mut c_void;
+        #[cfg(any(unix, target_os = "wasi"))]
         libc::pthread_setspecific(mmc_thread_data_key, td as *const c_void);
         omc_assert = omc_assert_simulation as *const c_void;
         omc_assert_warning = omc_assert_warning_simulation as *const c_void;
@@ -470,28 +473,28 @@ fn setup(
             return Err(format!("Wrong GUID {token}. Expected {}.", cstr(md.modelGUID)));
         }
         let cb = &*(*data).callback;
-        // FMI 1.0 has the generated `read_input_fmu`, the others `_init.bin`.
-        let init = match cb.read_input_fmu {
-            Some(_) => core::ptr::null_mut(),
-            None => {
-                let init = omc_fmu_init_load((*data).modelData);
-                let error = omc_fmu_init_error(init);
-                if !error.is_null() {
-                    let msg = cstr(error);
-                    omc_fmu_init_free(init);
-                    return Err(msg);
-                }
-                init
-            }
-        };
-        let fill = |start_only: c_int| match cb.read_input_fmu {
-            Some(f) => f((*data).modelData),
-            None => omc_fmu_init_variables(init, (*data).modelData, start_only),
-        };
-        match cb.read_simulation_info {
-            Some(f) => f((*data).simulationInfo),
-            None => omc_fmu_init_experiment(init, (*data).simulationInfo),
+        let init = omc_fmu_init_load((*data).modelData);
+        let error = omc_fmu_init_error(init);
+        if !error.is_null() {
+            let msg = cstr(error);
+            omc_fmu_init_free(init);
+            return Err(msg);
         }
+        // As omc_fmu_init.c reads it: the file of an FMU has no GUID.
+        let path = crate::model_data::init_file_path(md);
+        crate::equation_info::set_init_file(&path);
+        match omc_init::InitFile::read(&path) {
+            Ok(file) => {
+                crate::support::set_static_data(&file);
+                crate::model_data::read_sizes(&crate::init_bin::convert(file), &mut *(*data).modelData);
+            }
+            Err(e) => {
+                omc_fmu_init_free(init);
+                return Err(e);
+            }
+        }
+        let fill = |start_only: c_int| omc_fmu_init_variables(init, (*data).modelData, start_only);
+        omc_fmu_init_experiment(init, (*data).simulationInfo);
         crate::fmi::allocModelDataVars((*data).modelData, 0, td);
         crate::fmi::scalarAllocArrayAttributes((*data).modelData);
         if let Some(f) = cb.updateStructuralParameters {
@@ -503,9 +506,7 @@ fn setup(
         crate::fmi::setAllParamsToStart((*data).simulationInfo, (*data).modelData);
         crate::fmi::setAllVarsToStart(*(*data).localData, (*data).simulationInfo, (*data).modelData);
         fill(0);
-        if !init.is_null() {
-            omc_fmu_init_free(init);
-        }
+        omc_fmu_init_free(init);
         crate::fmi::initializeNonlinearSystems(data, td);
         crate::fmi::initializeLinearSystems(data, td);
         crate::fmi::initializeMixedSystems(data, td);
@@ -516,11 +517,9 @@ fn setup(
     if fmi3 {
         fmi3_arrays(&mut meta.fmi_vrs);
     }
-    if unsafe { (*(*data).callback).read_input_fmu.is_none() } {
-        let md = unsafe { &*(*data).modelData };
-        let path = format!("{}/{}_paramdeps.bin", cstr(md.resourcesDir), cstr(md.modelFilePrefix));
-        meta.param_deps = std::fs::read(&path).map_err(|_| format!("Cannot read {path}."))?;
-    }
+    let md = unsafe { &*(*data).modelData };
+    let path = format!("{}/{}_paramdeps.bin", cstr(md.resourcesDir), cstr(md.modelFilePrefix));
+    meta.param_deps = std::fs::read(&path).map_err(|_| format!("Cannot read {path}."))?;
     let inst = match kind {
         Kind::CoSimulation {
             event_mode_used,

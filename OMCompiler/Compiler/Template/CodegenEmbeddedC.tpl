@@ -85,8 +85,6 @@ import interface SimCodeBackendTV;
 
 import CodegenUtil.*;
 import CodegenUtilSimulation.*;
-import ExpressionDumpTpl;
-import DAEDumpTpl;
 
 template mainFile(SimCode simCode)
 ::=
@@ -396,7 +394,7 @@ template statement(DAE.Statement stmt)
       <%statementLst |> stmt => statement(stmt) ; separator="\n"%>
     }<%elseStatement(else_)%>
     >>
-  else error(sourceInfo(), 'Unsupported statement: <%DAEDumpTpl.dumpStatement(stmt)%>')
+  else error(sourceInfo(), 'Unsupported statement: <%DAEDump.ppStmtStr(stmt, 0)%>')
 end statement;
 
 template elseStatement(Else else_)
@@ -489,10 +487,10 @@ template daeExp(Exp exp)
   case IFEXP(__) then '(<%daeExp(expCond)%>) ? (<%daeExp(expThen)%>) : (<%daeExp(expElse)%>)'
   case CALL(attr=CALL_ATTR(builtin=true)) then daeExpCallBuiltin(exp)
   case CALL(__) then daeExpCall(exp)
-  case CREF(ty=T_ARRAY(__)) then error(sourceInfo(), 'CREF array... <%ExpressionDumpTpl.dumpExp(exp,"\"")%>')
+  case CREF(ty=T_ARRAY(__)) then error(sourceInfo(), 'CREF array... <%ExpressionBasics.dumpExpStr(exp,"\"")%>')
   case CREF(__) then cref(componentRef)
   case CAST(ty=T_REAL(__), exp=e) then daeExp(e)
-  else error(sourceInfo(), 'daeExp: Not supporting <%ExpressionDumpTpl.dumpExp(exp,"\"")%>')
+  else error(sourceInfo(), 'daeExp: Not supporting <%ExpressionBasics.dumpExpStr(exp,"\"")%>')
 end daeExp;
 
 template daeExpBinary(Exp exp1, Operator op, Exp exp2, Exp origExp)
@@ -511,7 +509,7 @@ template daeExpBinary(Exp exp1, Operator op, Exp exp2, Exp origExp)
   case EQUAL(__) then '(<%daeExp(exp1)%>)==(<%daeExp(exp2)%>)'
   case NEQUAL(__) then '(<%daeExp(exp1)%>)!=(<%daeExp(exp2)%>)'
 
-  else error(sourceInfo(), 'daeExpBinary: Not supporting operator? <%ExpressionDumpTpl.dumpExp(origExp,"\"")%>')
+  else error(sourceInfo(), 'daeExpBinary: Not supporting operator? <%ExpressionBasics.dumpExpStr(origExp,"\"")%>')
 end daeExpBinary;
 
 template daeExpCallBuiltin(Exp exp)
@@ -546,14 +544,14 @@ template daeExpCallBuiltin(Exp exp)
 
   /* TODO: pre needs to be handled in a special way */
   case CALL(path=IDENT(name="pre"),expLst={exp1}) then daeExp(exp1)
-  case CALL(__) then error(sourceInfo(), 'daeExpCallBuiltin: Not supported: <%ExpressionDumpTpl.dumpExp(exp,"\"")%>')
+  case CALL(__) then error(sourceInfo(), 'daeExpCallBuiltin: Not supported: <%ExpressionBasics.dumpExpStr(exp,"\"")%>')
 end daeExpCallBuiltin;
 
 template daeExpCall(Exp exp)
 ::=
   match exp
   case CALL(path=path,  attr=CALL_ATTR(__)) then '<%underscorePath(path)%>(comp<%expLst |> e => ', <%daeExp(e)%>'%>)'
-  case CALL(__) then error(sourceInfo(), 'daeExpCall: Not supported: <%ExpressionDumpTpl.dumpExp(exp,"\"")%>')
+  case CALL(__) then error(sourceInfo(), 'daeExpCall: Not supported: <%ExpressionBasics.dumpExpStr(exp,"\"")%>')
 end daeExpCall;
 
 template varArrayNameValues(SimVar var, Integer ix, Boolean isPre)
@@ -579,7 +577,7 @@ template constVal(Exp value, Type ty_)
   case ENUM_LITERAL(__) then index
   else (match ty_
     case T_REAL(__) then "0.0"
-    else error(sourceInfo(), 'No start value for variable... <%ExpressionDumpTpl.dumpExp(value,"\"")%>')
+    else error(sourceInfo(), 'No start value for variable... <%ExpressionBasics.dumpExpStr(value,"\"")%>')
   )
 end constVal;
 
@@ -726,7 +724,7 @@ template literalExpConst(Exp e, Integer i0)
 ::=
   match e
   case SCONST(__) then 'static const char * const OMCLIT<%i0%> = "<%Util.escapeModelicaStringToCString(string)%>";'
-  else error(sourceInfo(), 'Literal expression: <%ExpressionDumpTpl.dumpExp(e,"\"")%>')
+  else error(sourceInfo(), 'Literal expression: <%ExpressionBasics.dumpExpStr(e,"\"")%>')
 end literalExpConst;
 
 template callExternalObjectConstructors(ExtObjInfo extObjInfo)
@@ -739,17 +737,6 @@ template callExternalObjectConstructors(ExtObjInfo extObjInfo)
       ;separator="\n")
   end match
 end callExternalObjectConstructors;
-
-template callExternalObjectDestructors(ExtObjInfo extObjInfo)
-  "Generates function in simulation file."
-::=
-  match extObjInfo
-  case EXTOBJINFO(__) then
-    (vars |> var as SIMVAR(varKind=ext as EXTOBJ(__)) =>
-      'omc_<%underscorePath(ext.fullClassName)%>_destructor(threadData,<%cref(var.name)%>);'
-      ;separator="\n")
-  end match
-end callExternalObjectDestructors;
 
 annotation(__OpenModelica_Interface="codegen");
 end CodegenEmbeddedC;

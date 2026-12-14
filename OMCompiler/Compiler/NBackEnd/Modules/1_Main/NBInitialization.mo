@@ -71,9 +71,10 @@ protected
   import Jacobian = NBJacobian;
   import Module = NBModule;
   import Partitioning = NBPartitioning;
-  import Replacements = NBReplacements;
   import BPartition = NBPartition;
   import NBPartition.Partition;
+  import Replacements = NBReplacements;
+  import Resizable = NBResizable;
   import StrongComponent = NBStrongComponent;
   import Tearing = NBTearing;
 
@@ -178,12 +179,12 @@ public
 
       // Modules
       modules := {
-        (function BackendDAE.simplify(init = true), "Simplify"),
+        (function BackendDAE.simplify(init = true),               "Simplify"),
         (function Inline.main(inline_types = {DAE.NORM_INLINE(), DAE.BUILTIN_EARLY_INLINE(), DAE.EARLY_INLINE(), DAE.DEFAULT_INLINE()}, init = true), "Inline"),
-        (function Partitioning.main(kind = NBPartition.Kind.INI),  "Partitioning"),
-        (cleanup,                                                  "Cleanup"),
-        (function Causalize.main(kind = NBPartition.Kind.INI),     "Causalize"),
-        (function Tearing.main(kind = NBPartition.Kind.INI),       "Tearing")
+        (function Partitioning.main(kind = NBPartition.Kind.INI), "Partitioning"),
+        (cleanup,                                                 "Cleanup"),
+        (function Causalize.main(kind = NBPartition.Kind.INI),    "Causalize"),
+        (function Tearing.main(kind = NBPartition.Kind.INI),      "Tearing")
       };
       (bdae, clocks) := BackendDAE.applyModules(bdae, modules, eq_filter_opt, ClockIndexes.RT_CLOCK_NEW_BACKEND_INITIALIZATION);
 
@@ -261,6 +262,8 @@ public
           EquationKind kind;
           Expression start_exp;
           Pointer<Boolean> start_ok;
+          Option<list<Integer>> fixed_indices;
+          list<Integer> fixed_idx;
 
         // if it is an array create for-equation (fixed or unfixed)
         case Variable.VARIABLE() guard BVariable.isArray(var) algorithm
@@ -280,7 +283,12 @@ public
               return;
             end if;
           end if;
-          if BVariable.isFixed(var) then
+          fixed_indices := BVariable.fixedIndices(var);
+          if isSome(fixed_indices) then
+            SOME(fixed_idx) := fixed_indices;
+            createStartEquationSlice(Slice.SLICE(var, fixed_idx), ptr_start_vars, ptr_start_eqs, idx, true);
+            createStartEquationSlice(Slice.SLICE(var, {}), ptr_start_vars_init, ptr_start_eqs, idx, false);
+          elseif BVariable.isFixed(var) then
             createStartEquationSlice(Slice.SLICE(var, {}), ptr_start_vars, ptr_start_eqs, idx, BVariable.isFixed(var));
           else
             createStartEquationSlice(Slice.SLICE(var, {}), ptr_start_vars_init, ptr_start_eqs, idx, BVariable.isFixed(var));
@@ -902,6 +910,7 @@ public
     EquationKind kind;
     Iterator iterator;
     list<Pointer<Equation>> sliced_eqn;
+    list<Integer> var_sizes;
   algorithm
     var_ptr := Slice.getT(var_slice);
     name    := BVariable.getVarName(var_ptr);
@@ -939,13 +948,37 @@ public
     if isSome(start_eq) then
       // empty list indicates full array, slice otherwise
       if not listEmpty(var_slice.indices) then
-        (sliced_eqn, _) := Equation.slice(Util.getOption(start_eq), var_slice.indices);
+        // the indices of resizable arrays only hold for the analysis sizes, the iterators are innermost first
+        var_sizes := list(Dimension.size(d, true) for d in Type.arrayDims(Variable.typeOf(Pointer.access(var_ptr))));
+        sliced_eqn := match Resizable.restrictedFors(Util.getOption(start_eq), list(reversedIndex(i, var_sizes) for i in var_slice.indices), idx, NBEquation.START_STR)
+          case SOME(sliced_eqn) then sliced_eqn;
+          else algorithm
+            (sliced_eqn, _) := Equation.slice(Util.getOption(start_eq), var_slice.indices);
+            // the pieces need their own names
+            for eqn in List.restOrEmpty(sliced_eqn) loop
+              Equation.createName(eqn, idx, NBEquation.START_STR);
+            end for;
+          then sliced_eqn;
+        end match;
         Pointer.update(ptr_start_eqs, listAppend(Pointer.access(ptr_start_eqs), sliced_eqn));
       else
         Pointer.update(ptr_start_eqs, Util.getOption(start_eq) :: Pointer.access(ptr_start_eqs));
       end if;
     end if;
   end createStartEquationSlice;
+
+  function reversedIndex
+    "the flat index (zero based, last dimension fastest) of the reversed location"
+    input Integer index;
+    input list<Integer> sizes;
+    output Integer res = 0;
+  protected
+    list<Integer> loc = listReverse(Resizable.indexLocation(index, sizes));
+  algorithm
+    for tpl in List.zip(loc, listReverse(sizes)) loop
+      res := res * Util.tuple22(tpl) + Util.tuple21(tpl);
+    end for;
+  end reversedIndex;
 
   function createStartExpressionSlice
     input Expression exp;
@@ -1149,6 +1182,7 @@ public
 
           // initial() -> true, initialSimplified() -> true
           init_0 := list(Partition.mapEqn(par, function cleanupInitialCall(kind = Partition.getKind(par))) for par in init_0);
+          init_0 := list(expandIfEquations(par) for par in init_0);
           // homotopy(actual, simplified) -> simplified
           init_0 := list(Partition.mapExp(par, function cleanupHomotopy(kind = Partition.getKind(par))) for par in init_0);
 
@@ -1157,6 +1191,7 @@ public
 
         // initial() -> true, initialSimplified() -> false
         bdae.init := list(Partition.mapEqn(par, function cleanupInitialCall(kind = Partition.getKind(par))) for par in bdae.init);
+        bdae.init := list(expandIfEquations(par) for par in bdae.init);
 
       then bdae;
 
@@ -1189,6 +1224,34 @@ public
       eq := Equation.simplify(eq);
     end if;
   end cleanupInitialCall;
+
+  function expandIfEquations
+    "Replaces each if-equation that has only an unconditional branch left by
+    the equations of that branch. The branches of an if-equation with
+    initialSimplified() can have different sizes."
+    input output Partition par;
+  protected
+    list<Pointer<Equation>> eqns = {};
+    Boolean expanded = false;
+  algorithm
+    for eqn_ptr in EquationPointers.toList(par.equations) loop
+      eqns := match Pointer.access(eqn_ptr)
+        local
+          IfEquationBody body;
+        // init and init_0 share the pointers of the branch equations
+        case Equation.IF_EQUATION(body = body as IfEquationBody.IF_EQUATION_BODY(else_if = NONE()))
+          guard Expression.isEnd(body.condition)
+          algorithm
+            expanded := true;
+          then List.append_reverse(list(Pointer.create(Pointer.access(e)) for e in body.then_eqns), eqns);
+        else eqn_ptr :: eqns;
+      end match;
+    end for;
+
+    if expanded then
+      par.equations := EquationPointers.fromList(listReverse(eqns));
+    end if;
+  end expandIfEquations;
 
   function cleanupHomotopy
     input output Expression exp;

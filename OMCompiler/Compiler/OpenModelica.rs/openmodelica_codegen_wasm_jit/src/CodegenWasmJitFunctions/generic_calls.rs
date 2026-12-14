@@ -20,7 +20,7 @@ pub(crate) fn emit_resizable_assign(
 ) -> Result<()> {
     let call = lookup_call(ctx, call_index)?;
     let iters: Vec<&BackendDAE::SimIterator> = (&**iters).into_iter().collect();
-    emit_loops(ctx, &iters, &mut |ctx| emit_call_body(ctx, &call))
+    emit_loops(ctx, &iters, &mut |ctx, _| emit_call_body(ctx, &call))
 }
 
 /// `SES_GENERIC_ASSIGN`: run call `call_index` for each index in `scal_indices`.
@@ -389,29 +389,14 @@ pub(crate) fn emit_index_list_loop(
 /// A constant `Integer[:]` table as a module-wide object; leaves its element-data
 /// address in a fresh local.
 fn emit_const_int_table(ctx: &mut FnCtx, values: &[i32]) -> Result<u32> {
-    let array: List<metamodelica::Ref<DAE::Exp>> = values
-        .iter()
-        .map(|&v| metamodelica::Ref::new(DAE::Exp::ICONST { integer: v }))
-        .collect();
-    let ty = metamodelica::Ref::new(DAE::Type::T_ARRAY {
-        ty: metamodelica::Ref::new(DAE::Type::T_INTEGER {
-            varLst: metamodelica::nil(),
-        }),
-        dims: metamodelica::list![metamodelica::Ref::new(DAE::Dimension::DIM_INTEGER {
-            integer: values.len() as i32
-        })],
-    });
-    let exp = DAE::Exp::ARRAY {
-        ty,
-        scalar: true,
-        array,
-    };
-    let g = shared_lits::intern_const(&exp);
-    let ptr = ctx.alloc_temp(WTy::I32);
-    ctx.emit(we::Instruction::GlobalGet(g));
-    ctx.emit(we::Instruction::Call(rt_index("rt_array_data")?));
-    ctx.emit(we::Instruction::LocalSet(ptr));
-    Ok(ptr)
+    {
+        let table = ctx.alloc_temp(VTy::Ptr);
+        ctx.emit(Op::CConst(
+            values.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>().into(),
+        ));
+        ctx.emit(we::Instruction::LocalSet(table));
+        return Ok(table);
+    }
 }
 
 fn int_list(values: &List<i32>) -> Vec<i32> {
@@ -439,15 +424,80 @@ fn iter_sub_iter(iter: &BackendDAE::SimIterator) -> &SubIters {
     }
 }
 
+/// The iteration of one loop of [`emit_loops`].
+#[derive(Clone, Copy)]
+pub(crate) enum LoopPosition {
+    Range { it: u32, start: u32, step: u32 },
+    List { counter: u32 },
+}
+
+impl LoopPosition {
+    /// C's `forIteratorBody`: the zero-based iteration.
+    pub(crate) fn emit(self, ctx: &mut FnCtx) {
+        use we::Instruction as I;
+        match self {
+            LoopPosition::Range { it, start, step } => {
+                ctx.emit(I::LocalGet(it));
+                ctx.emit(I::LocalGet(start));
+                ctx.emit(I::I32Sub);
+                ctx.emit(I::LocalGet(step));
+                ctx.emit(I::I32DivS);
+            }
+            LoopPosition::List { counter } => ctx.emit(I::LocalGet(counter)),
+        }
+    }
+}
+
+type LoopBody<'a> = dyn FnMut(&mut FnCtx, &[LoopPosition]) -> Result<()> + 'a;
+
 /// C's `forIterator`: nested loops over `iters`, outermost first.
-fn emit_loops(
+/// C's `forIteratorBody` chain in the body of [`emit_loops`]: the zero-based
+/// position of the iteration, the first iterator the fastest, in a new local.
+pub(crate) fn emit_flat_position(
     ctx: &mut FnCtx,
     iters: &[&BackendDAE::SimIterator],
-    body: &mut dyn FnMut(&mut FnCtx) -> Result<()>,
+    positions: &[LoopPosition],
+) -> Result<u32> {
+    use we::Instruction as I;
+    let tmp = ctx.alloc_temp(WTy::I32);
+    ctx.emit(I::I32Const(0));
+    ctx.emit(I::LocalSet(tmp));
+    for (iter, position) in iters.iter().zip(positions).rev() {
+        position.emit(ctx);
+        emit_iter_size(ctx, iter)?;
+        ctx.emit(I::LocalGet(tmp));
+        ctx.emit(I::I32Mul);
+        ctx.emit(I::I32Add);
+        ctx.emit(I::LocalSet(tmp));
+    }
+    Ok(tmp)
+}
+
+/// The number of iterations of `iter`.
+pub(crate) fn emit_iter_size(ctx: &mut FnCtx, iter: &BackendDAE::SimIterator) -> Result<()> {
+    match iter {
+        BackendDAE::SimIterator::SIM_ITERATOR_RANGE { size, .. } => {
+            let w = compile_exp(ctx, size)?;
+            coerce(ctx, w, WTy::I32);
+        }
+        BackendDAE::SimIterator::SIM_ITERATOR_LIST { size, .. } => ctx.emit(we::Instruction::I32Const(*size)),
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_loops(ctx: &mut FnCtx, iters: &[&BackendDAE::SimIterator], body: &mut LoopBody) -> Result<()> {
+    emit_loops_at(ctx, iters, &mut Vec::new(), body)
+}
+
+fn emit_loops_at(
+    ctx: &mut FnCtx,
+    iters: &[&BackendDAE::SimIterator],
+    positions: &mut Vec<LoopPosition>,
+    body: &mut LoopBody,
 ) -> Result<()> {
     use we::Instruction as I;
     let Some((iter, rest)) = iters.split_first() else {
-        return body(ctx);
+        return body(ctx, positions);
     };
     let BackendDAE::SimIterator::SIM_ITERATOR_RANGE {
         name,
@@ -458,7 +508,7 @@ fn emit_loops(
         ..
     } = iter
     else {
-        return emit_list_loop(ctx, iter, rest, body);
+        return emit_list_loop(ctx, iter, rest, positions, body);
     };
     let it = ctx.alloc_temp(WTy::I32);
     let start_l = ctx.alloc_temp(WTy::I32);
@@ -482,7 +532,13 @@ fn emit_loops(
     ctx.emit(I::I32Eqz);
     ctx.emit(I::BrIf(1));
     let sub_bounds = emit_sub_iters(ctx, sub_iter, it)?;
-    emit_loops(ctx, rest, body)?;
+    positions.push(LoopPosition::Range {
+        it,
+        start: start_l,
+        step: step_l,
+    });
+    emit_loops_at(ctx, rest, positions, body)?;
+    positions.pop();
     for b in sub_bounds.into_iter().rev() {
         unbind_iter(ctx, b);
     }
@@ -502,7 +558,8 @@ fn emit_list_loop(
     ctx: &mut FnCtx,
     iter: &BackendDAE::SimIterator,
     rest: &[&BackendDAE::SimIterator],
-    body: &mut dyn FnMut(&mut FnCtx) -> Result<()>,
+    positions: &mut Vec<LoopPosition>,
+    body: &mut LoopBody,
 ) -> Result<()> {
     use we::Instruction as I;
     let BackendDAE::SimIterator::SIM_ITERATOR_LIST {
@@ -540,7 +597,9 @@ fn emit_list_loop(
     ctx.emit(I::I32Add);
     ctx.emit(I::LocalSet(counter));
     let sub_bounds = emit_sub_iters(ctx, sub_iter, counter)?;
-    emit_loops(ctx, rest, body)?;
+    positions.push(LoopPosition::List { counter: k });
+    emit_loops_at(ctx, rest, positions, body)?;
+    positions.pop();
     for b in sub_bounds.into_iter().rev() {
         unbind_iter(ctx, b);
     }

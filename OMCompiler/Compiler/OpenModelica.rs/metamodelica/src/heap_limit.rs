@@ -1,5 +1,4 @@
-//! A heap ceiling the compiler can recover from, standing in for the C
-//! runtime's `omc_GC_set_max_heap_size` + `mmc_do_out_of_memory`.
+//! A heap ceiling the compiler can recover from.
 //!
 //! A watchdog samples what the OS reports the process using; past the ceiling it
 //! flags a trip that the next allocation turns into an [`OutOfMemory`] unwind,
@@ -78,12 +77,23 @@ pub fn recovering() -> bool {
     TRIPPED.load(Relaxed)
 }
 
+/// What the process can still map before the address-space ceiling trips;
+/// `None` when it has no such ceiling.
+pub fn address_space_room() -> Option<usize> {
+    let limit = AS_LIMIT.load(Relaxed);
+    let (resident, mapped) = footprint();
+    if limit == 0 || resident == 0 {
+        return None;
+    }
+    Some(limit.max(AS_FLOOR.load(Relaxed)).saturating_sub(mapped))
+}
+
 /// The ceiling on resident memory in bytes; 0 means unlimited.
 pub fn max_heap_size() -> usize {
     LIMIT.load(Relaxed)
 }
 
-/// Bytes of resident memory; 0 lifts every ceiling. Backs `GCExt.setMaxHeapSize`.
+/// Bytes of resident memory; 0 lifts every ceiling. Backs `Memory.setMaxHeapSize`.
 pub fn set_max_heap_size(bytes: usize) {
     arm(bytes);
 }

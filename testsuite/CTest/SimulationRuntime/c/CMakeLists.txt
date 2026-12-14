@@ -4,11 +4,11 @@ add_subdirectory(simulation/inputXML/unit)
 add_subdirectory(simulation/jacobian)
 add_subdirectory(simulation/solver/model_help)
 add_subdirectory(simulation/solver/nonlinearValuesList)
+add_subdirectory(simulation/solver/spatialDistribution)
 add_subdirectory(util/real_array)
 add_subdirectory(util/integer_array)
 add_subdirectory(util/boolean_array)
 add_subdirectory(util/string_array)
-add_subdirectory(runtime/assc)
 
 # Used to build all testsuite dependencies before running ctest
 add_custom_target(ctestsuite-depends DEPENDS
@@ -19,9 +19,9 @@ add_custom_target(ctestsuite-depends DEPENDS
   ctestsuite-simulation-jacobian
   ctestsuite-simulation-solver-model_help
   ctestsuite-simulation-solver-nonlinearValuesList
+  ctestsuite-simulation-solver-spatialDistribution
   ctestsuite-util-real_array
   ctestsuite-util-integer_array
   ctestsuite-util-boolean_array
   ctestsuite-util-string_array
-  ctestsuite-runtime-assc
 )

@@ -68,11 +68,6 @@ package builtin
     output Integer c;
   end intAdd;
 
-  function intNeg
-    input Integer a;
-    output Integer b;
-  end intNeg;
-
   function boolAnd
     input Boolean b1;
     input Boolean b2;
@@ -108,29 +103,11 @@ package builtin
     output Integer c;
   end intMul;
 
-  function intDiv
-    input Integer a;
-    input Integer b;
-    output Integer c;
-  end intDiv;
-
-  function intMod
-    input Integer a;
-    input Integer b;
-    output Integer c;
-  end intMod;
-
   function intEq
     input Integer a;
     input Integer b;
     output Boolean c;
   end intEq;
-
-  function realEq
-    input Real a;
-    input Real b;
-    output Boolean c;
-  end realEq;
 
   function realAlmostEq
     input Real a;
@@ -161,11 +138,6 @@ package builtin
     input Integer i;
     output Real r;
   end intReal;
-
-  function realInt
-    input Real r;
-    output Integer i;
-  end realInt;
 
   function arrayList
     replaceable type TypeVar subtypeof Any;
@@ -256,17 +228,6 @@ package builtin
     input Integer i;
     output String s;
   end intString;
-
-  function stringHashDjb2
-    input String str;
-    output Integer hash;
-  end stringHashDjb2;
-
-  function stringHashDjb2Mod
-    input String str;
-    input Integer mod;
-    output Integer hash;
-  end stringHashDjb2Mod;
 
   uniontype SourceInfo "The Info attribute provides location information for elements and classes."
     record SOURCEINFO
@@ -468,6 +429,7 @@ end SparsityRow;
     record SPARSITY
       list<SparsityRow> rows;
       Boolean resizable;
+      list<list<SparsityRow>> loops;
     end SPARSITY;
 
     record EMPTY
@@ -1259,20 +1221,28 @@ package SimCodeFunction
     end RECORD_CONSTRUCTOR;
   end Function;
 
+  uniontype ExternalStruct
+    record EXTERNAL_STRUCT
+      String tag;
+      list<String> memberNames;
+      list<String> includes;
+      Boolean define;
+    end EXTERNAL_STRUCT;
+  end ExternalStruct;
+
   uniontype RecordDeclaration
     record RECORD_DECL_FULL
       String name;
       Option<String> aliasName;
       Absyn.Path defPath;
       list<Variable> variables;
-      Boolean usedExternally;
+      Option<ExternalStruct> externalStruct;
     end RECORD_DECL_FULL;
     record RECORD_DECL_ADD_CONSTRCTOR
       String ctor_name;
       String name;
       list<Variable> variables;
       Absyn.Path defPath;
-      Boolean usedExternally;
     end RECORD_DECL_ADD_CONSTRCTOR;
     record RECORD_DECL_DEF
       Absyn.Path path;
@@ -1381,11 +1351,6 @@ package SimCodeCodegenUtil
     output list<SimCode.ClockedPartition> clockedPartitions;
   end getClockedPartitions;
 
-  function functionInfo
-    input SimCodeFunction.Function fn;
-    output builtin.SourceInfo info;
-  end functionInfo;
-
   function countDynamicExternalFunctions
     input list<SimCodeFunction.Function> inFncLst;
     output Integer outDynLoadFuncs;
@@ -1401,21 +1366,10 @@ package SimCodeCodegenUtil
     output list<list<Integer>> outIndexes;
   end dimsToAllIndexes;
 
-  function sortEqSystems
-    input list<SimCode.SimEqSystem> eqs;
-    output list<SimCode.SimEqSystem> outEqs;
-  end sortEqSystems;
-
   function getEnumerationTypes
     input SimCodeVar.SimVars inVars;
     output list<SimCodeVar.SimVar> outVars;
   end getEnumerationTypes;
-
-  function getFMIModelStructure
-    input SimCode.SimCode simCode;
-    input list<SimCode.JacobianMatrix> jacobianMatrices;
-    output SimCode.FmiModelStructure outFmiModelStructure;
-  end getFMIModelStructure;
 
   function getStateSimVarIndexFromIndex
     input list<SimCodeVar.SimVar> inStateVars;
@@ -1442,23 +1396,6 @@ package SimCodeCodegenUtil
     input SimCode.SimCode simCode;
     output Integer idxOut;
   end getMaxSimEqSystemIndex;
-
-  function translateSparsePatterSimVarInts
-    input list<tuple<DAE.ComponentRef, list<DAE.ComponentRef>>> sparsePattern;
-    input SimCode.SimCode simCode;
-    output list<tuple<Integer, list<Integer>>> outSparsePattern;
-  end translateSparsePatterSimVarInts;
-
-  function translateColorsSimVarInts
-    input list<list<DAE.ComponentRef>> inColors;
-    input SimCode.SimCode simCode;
-    output list<list<Integer>> outColors;
-  end translateColorsSimVarInts;
-
-  function getDaeEqsNotPartOfOdeSystem
-    input SimCode.SimCode iSimCode;
-    output list<SimCode.SimEqSystem> oEqs;
-  end getDaeEqsNotPartOfOdeSystem;
 
   function getValueReference
     input SimCodeVar.SimVar inSimVar;
@@ -1546,11 +1483,6 @@ package SimCodeCodegenUtil
     input HashTableCrefSimVar.HashTable ht;
     output Option<tuple<list<Integer>, list<Integer>>> result;
   end scalarSparsityRow;
-
-  function isDimensionParameter
-    input SimCodeVar.SimVar var;
-    output Boolean b;
-  end isDimensionParameter;
 
   function isStructuralParameter
     input SimCodeVar.SimVar var;
@@ -1757,14 +1689,6 @@ package SimCodeCodegenUtil
     output String oVarIndex;
   end getVarIndexHeadByMapping;
 
-  function getVarIndexByMapping
-    input HashTableCrIListArray.HashTable iVarToArrayIndexMapping;
-    input DAE.ComponentRef iVarName;
-    input Boolean iColumnMajor;
-    input String iIndexForUndefinedReferences;
-    output String oVarIndex;
-  end getVarIndexByMapping;
-
   function providesDirectionalDerivative
     input SimCode.SimCode inSimCode;
     output Boolean b;
@@ -1797,12 +1721,6 @@ package SimCodeCodegenUtil
     output Option<Integer> clockIndex;
   end getClockIndex;
 
-  function computeDependencies
-    input list<SimCode.SimEqSystem> eqs;
-    input DAE.ComponentRef cref;
-    output list<SimCode.SimEqSystem> deps;
-  end computeDependencies;
-
   function getSimEqSysForIndex
     input Integer idx;
     input list<SimCode.SimEqSystem> allSimEqs;
@@ -1814,14 +1732,6 @@ package SimCodeCodegenUtil
     input list<SimCode.SimEqSystem> allSes;
     output list<SimCode.SimEqSystem> sesOut;
   end getSimEqSystemsByIndexLst;
-
-  function getInputIndex
-    input SimCodeVar.SimVar var;
-    output Integer inputIndex;
-  end getInputIndex;
-
-  function resetFunctionIndex
-  end resetFunctionIndex;
 
   function addFunctionIndex
     input String prefix;
@@ -1839,6 +1749,12 @@ package SimCodeCodegenUtil
     output list<tuple<Integer, Integer, Integer, Integer, SimCodeVar.SimVar>> runs;
   end simVarIndexRuns;
 
+  function nlsStaticDataInInitFile
+    input list<DAE.ComponentRef> crefs;
+    input SimCode.SimCode simCode;
+    output Boolean b;
+  end nlsStaticDataInInitFile;
+
   function getSimCode
     output SimCode.SimCode code;
   end getSimCode;
@@ -1849,14 +1765,15 @@ package SimCodeCodegenUtil
     output Boolean checked;
   end isCheckedDivisor;
 
-  function isSimulationCodegen
-    output Boolean simulation;
-  end isSimulationCodegen;
-
   function timeEventTrigger
     input DAE.Exp rel;
     output Option<tuple<DAE.Exp, Boolean>> trigger;
   end timeEventTrigger;
+
+  function isInPlaceArrayOp
+    input DAE.Exp exp;
+    output Boolean b;
+  end isInPlaceArrayOp;
 
   function isTimeEventRelation
     input DAE.Exp rel;
@@ -2029,6 +1946,16 @@ package SimCodeCodegenUtil
     input SimCode.SimGenericCall call;
     output String str;
   end simGenericCallString;
+
+  function crefStrNoUnderscore
+    input DAE.ComponentRef cr;
+    output String str;
+  end crefStrNoUnderscore;
+
+  function crefStrMatlabSafe
+    input DAE.ComponentRef cr;
+    output String str;
+  end crefStrMatlabSafe;
 end SimCodeCodegenUtil;
 
 package SimCodeFunctionUtil
@@ -2042,20 +1969,10 @@ package SimCodeFunctionUtil
     output Boolean s;
   end isParallelFunctionContext;
 
-  function createDAEString
-    input String inString;
-    output DAE.Exp outExp;
-  end createDAEString;
-
   function crefSubIsScalar
     input DAE.ComponentRef cref;
     output Boolean isScalar;
   end crefSubIsScalar;
-
-  function crefNoSub
-    input DAE.ComponentRef cref;
-    output Boolean noSub;
-  end crefNoSub;
 
   function crefIsScalar
     input DAE.ComponentRef cref;
@@ -2086,43 +2003,6 @@ package SimCodeFunctionUtil
     output list<DAE.Statement> outAssigns;
   end splitRecordAssignmentToMemberAssignments;
 
-  function derComponentRef
-    input DAE.ComponentRef inCref;
-    output DAE.ComponentRef derCref;
-  end derComponentRef;
-
-  function hackArrayReverseToCref
-    input DAE.Exp inExp;
-    input SimCodeFunction.Context context;
-    output DAE.Exp outExp;
-  end hackArrayReverseToCref;
-
-  function hackGetFirstExternalFunctionLib
-    input list<String> libs;
-    output String outFirstLib;
-  end hackGetFirstExternalFunctionLib;
-
-  function hackMatrixReverseToCref
-    input DAE.Exp inExp;
-    input SimCodeFunction.Context context;
-    output DAE.Exp outExp;
-  end hackMatrixReverseToCref;
-
-  function createArray
-    input Integer size;
-    output DAE.Exp outArray;
-  end createArray;
-
-  function createAssertforSqrt
-    input DAE.Exp inExp;
-    output DAE.Exp outExp;
-  end createAssertforSqrt;
-
-  function elementVars
-    input list<DAE.Element> ld;
-    output list<SimCodeFunction.Variable> vars;
-  end elementVars;
-
   function isBoxedFunction
     input SimCodeFunction.Function fn;
     output Boolean b;
@@ -2139,19 +2019,6 @@ package SimCodeFunctionUtil
     output Integer outInt;
   end incrementInt;
 
-  function decrementInt
-    input Integer inInt;
-    input Integer decrement;
-    output Integer outInt;
-  end decrementInt;
-
-  function buildCrefExpFromAsub
-    input DAE.Exp cref;
-    input list<DAE.Exp> subs;
-    output DAE.Exp cRefOut;
-  end buildCrefExpFromAsub;
-
-
   function buildCrefExpFromSubs
     input DAE.Exp cref;
     input list<DAE.Subscript> subs;
@@ -2164,34 +2031,15 @@ package SimCodeFunctionUtil
     output list<DAE.Subscript> outSubs;
   end padAsubSubscripts;
 
-  function codegenResetTryThrowIndex
-  end codegenResetTryThrowIndex;
-
   function isTrivialRecord
     input String name;
     output Boolean b;
   end isTrivialRecord;
 
-  function codegenPushTryThrowIndex
-    input Integer i;
-  end codegenPushTryThrowIndex;
-
-  function codegenPopTryThrowIndex
-  end codegenPopTryThrowIndex;
-
-  function codegenPeekTryThrowIndex
-    output Integer i;
-  end codegenPeekTryThrowIndex;
-
   function twodigit
     input Integer i;
     output String s;
   end twodigit;
-
-  function generateSubPalceholders
-    input DAE.ComponentRef cr;
-    output String outdef;
-  end generateSubPalceholders;
 
   function getCurrentCrefPrefix
     input SimCodeFunction.Context context;
@@ -2451,10 +2299,6 @@ package System
     output Integer maxIndex;
   end tmpTickMaximum;
 
-  function getCurrentTimeStr
-    output String timeStr;
-  end getCurrentTimeStr;
-
   function getUUIDStr
     output String uuidStr;
   end getUUIDStr;
@@ -2479,23 +2323,6 @@ package System
     input String str;
     output String outStr;
   end dirname;
-
-  function os
-    output String str;
-  end os;
-
-  function strtok
-    input String s1;
-    input String s2;
-    output list<String> tokens;
-  end strtok;
-
-  function covertTextFileToCLiteral
-    input String textFile;
-    input String outFile;
-    input String target;
-    output Boolean success;
-  end covertTextFileToCLiteral;
 
   function openModelicaPlatform
     output String platform;
@@ -2605,10 +2432,6 @@ protected package AbsynUtil
     output String outString;
   end pathString;
 
-  function pathLastIdent
-    input Absyn.Path inPath;
-    output String str;
-  end pathLastIdent;
 end AbsynUtil;
 
 package MMath
@@ -2775,42 +2598,17 @@ package DAE
       Exp exp;
       Option<Exp> sz;
     end SIZE;
-    record CODE
-      Absyn.CodeNode code;
-      Type ty;
-    end CODE;
     record REDUCTION
       ReductionInfo reductionInfo;
       Exp expr;
       ReductionIterators iterators;
     end REDUCTION;
-    record LIST
-      list<Exp> valList;
-    end LIST;
-    record CONS
-      Exp car;
-      Exp cdr;
-    end CONS;
-    record META_TUPLE
-      list<Exp> listExp;
-    end META_TUPLE;
-    record META_OPTION
-      Option<Exp> exp;
-    end META_OPTION;
     record METARECORDCALL
       Absyn.Path path;
       list<Exp> args;
       list<String> fieldNames;
       Integer index;
     end METARECORDCALL;
-    record MATCHEXPRESSION
-      DAE.MatchType matchType;
-      list<Exp> inputs;
-      list<list<String>> aliases;
-      list<Element> localDecls;
-      list<MatchCase> cases;
-      Type et;
-    end MATCHEXPRESSION;
     record BOX
       Exp exp;
     end BOX;
@@ -2822,9 +2620,11 @@ package DAE
       Integer index;
       Exp exp;
     end SHARED_LITERAL;
-    record PATTERN
-      Pattern pattern;
-    end PATTERN;
+    record LET
+      Ident name;
+      Exp binding;
+      Exp body;
+    end LET;
   end Exp;
 
   uniontype CallAttributes
@@ -2860,59 +2660,6 @@ package DAE
       Option<Exp> foldExp "For example, max(ident,$res) or ident+$res; array() does not use this feature; DO NOT TRAVERSE THIS EXPRESSION!";
     end REDUCTIONINFO;
   end ReductionInfo;
-
-  uniontype MatchCase
-    record CASE
-      list<Pattern> patterns "ELSE is handled by not doing pattern-matching";
-      Option<Exp> patternGuard;
-      list<Element> localDecls;
-      list<Statement> body;
-      Option<Exp> result;
-      builtin.SourceInfo resultInfo;
-      Integer jump;
-    end CASE;
-  end MatchCase;
-
-  uniontype Pattern "Patterns deconstruct expressions"
-    record PAT_WILD "_"
-    end PAT_WILD;
-    record PAT_CONSTANT "compare to this constant value using equality"
-      Option<Type> ty "so we can unbox if needed";
-      Exp exp;
-    end PAT_CONSTANT;
-    record PAT_AS "id as pat"
-      String id;
-      Option<Type> ty;
-      Pattern pat;
-    end PAT_AS;
-    record PAT_AS_FUNC_PTR "id as pat"
-      String id;
-      Pattern pat;
-    end PAT_AS_FUNC_PTR;
-    record PAT_META_TUPLE "(pat1,...,patn)"
-      list<Pattern> patterns;
-    end PAT_META_TUPLE;
-    record PAT_CALL_TUPLE "(pat1,...,patn)"
-      list<Pattern> patterns;
-    end PAT_CALL_TUPLE;
-    record PAT_CONS "head::tail"
-      Pattern head;
-      Pattern tail;
-    end PAT_CONS;
-    record PAT_CALL "RECORD(pat1,...,patn); all patterns are positional"
-      Absyn.Path name;
-      Integer index;
-      list<Pattern> patterns;
-      Boolean knownSingleton;
-    end PAT_CALL;
-    record PAT_CALL_NAMED "RECORD(pat1,...,patn); all patterns are named"
-      Absyn.Path name;
-      list<tuple<Pattern,String,Type>> patterns;
-    end PAT_CALL_NAMED;
-    record PAT_SOME "SOME(pat)"
-      Pattern pat;
-    end PAT_SOME;
-  end Pattern;
 
   uniontype ComponentRef
     record CREF_QUAL
@@ -3118,10 +2865,6 @@ package DAE
     record STMT_CONTINUE
       ElementSource source;
     end STMT_CONTINUE;
-    record STMT_FAILURE
-      list<Statement> body;
-      ElementSource source;
-    end STMT_FAILURE;
     record STMT_NORETCALL
       Exp exp;
       ElementSource source;
@@ -3261,36 +3004,6 @@ package DAE
     end T_ANYTYPE;
 
     // MetaModelica extensions
-    record T_METALIST "MetaModelica list type"
-      Type ty "listType";
-    end T_METALIST;
-
-    record T_METATUPLE "MetaModelica tuple type"
-      list<Type> types;
-    end T_METATUPLE;
-
-    record T_METAOPTION "MetaModelica option type"
-      Type ty;
-    end T_METAOPTION;
-
-    record T_METAUNIONTYPE "MetaModelica Uniontype, added by simbj"
-      list<Absyn.Path> paths;
-      Boolean knownSingleton "The runtime system (dynload), does not know if the value is a singleton. But optimizations are safe if this is true.";
-    end T_METAUNIONTYPE;
-
-    record T_METARECORD "MetaModelica Record, used by Uniontypes. added by simbj"
-      Absyn.Path path;
-      Absyn.Path utPath "the path to its uniontype; this is what we match the type against";
-      // If the metarecord constructor was added to the FunctionTree, this would
-      // not be needed. They are used to create the datatype in the runtime...
-      Integer index; //The index in the uniontype
-      list<Var> fields;
-      Boolean knownSingleton "The runtime system (dynload), does not know if the value is a singleton. But optimizations are safe if this is true.";
-    end T_METARECORD;
-
-    record T_METAARRAY
-      Type ty;
-    end T_METAARRAY;
 
     record T_METABOXED "Used for MetaModelica generic types"
       Type ty;
@@ -3299,10 +3012,6 @@ package DAE
     record T_METAPOLYMORPHIC
       String name;
     end T_METAPOLYMORPHIC;
-
-    record T_METATYPE "this type contains all the meta types"
-      Type ty;
-    end T_METATYPE;
 
   end Type;
 
@@ -3370,14 +3079,6 @@ package DAE
       Exp exp;
     end INDEX;
   end Subscript;
-
-  uniontype MatchType
-  record MATCHCONTINUE end MATCHCONTINUE;
-  record TRY_STACKOVERFLOW end TRY_STACKOVERFLOW;
-    record MATCH
-      Option<tuple<Integer,Type,Integer>> switch;
-    end MATCH;
-  end MatchType;
 
   uniontype ElementSource
     record SOURCE
@@ -4083,13 +3784,6 @@ package Util
     end DATETIME;
   end DateTime;
 
-  function stringReplaceChar
-    input String inString1;
-    input String inString2;
-    input String inString3;
-    output String outString;
-  end stringReplaceChar;
-
   function escapeModelicaStringToCString
     input String modelicaString;
     output String cString;
@@ -4103,11 +3797,6 @@ package Util
   function getCurrentDateTime
     output DateTime dt;
   end getCurrentDateTime;
-
-  function intProduct
-    input list<Integer> lst;
-    output Integer i;
-  end intProduct;
 
    function mulStringDelimit2Int
     input String lst;
@@ -4125,11 +3814,6 @@ package Util
     input Option<Type_a> inOption;
     output Type_a out;
   end getOption;
-
-  function stringBool
-  input String inString;
-  output Boolean outBoolean;
-  end stringBool;
 
   function hashFileNamePrefix
     input String inFileNamePrefix;
@@ -4199,13 +3883,6 @@ package List
     output Integer outPosition;
   end position;
 
-  function splitEqualParts
-    replaceable type Type_a subtypeof Any;
-    input list<Type_a> inList;
-    input Integer inParts;
-    output list<list<Type_a>> outParts;
-  end splitEqualParts;
-
   function restOrEmpty
     replaceable type Type_a subtypeof Any;
     input list<Type_a> inList;
@@ -4265,6 +3942,11 @@ package ComponentReferenceBasics
     output list<DAE.Subscript> subs;
   end crefSubs;
 
+  function crefLiteralFlatOffset
+    input DAE.ComponentRef cref;
+    output Integer offset;
+  end crefLiteralFlatOffset;
+
   function crefStripLastSubs
     input DAE.ComponentRef inComponentRef;
     output DAE.ComponentRef outComponentRef;
@@ -4272,11 +3954,6 @@ package ComponentReferenceBasics
 end ComponentReferenceBasics;
 
 package ComponentReference
-
-  function crefAppendedSubs
-    input DAE.ComponentRef cref;
-    output String s;
-  end crefAppendedSubs;
 
   function makeUntypedCrefIdent
     input String ident;
@@ -4299,11 +3976,6 @@ package ComponentReference
     output DAE.Type res;
   end crefTypeFull;
 
-  function crefLastType
-    input DAE.ComponentRef inRef;
-    output DAE.Type res;
-  end crefLastType;
-
   function crefTypeConsiderSubs
     input DAE.ComponentRef cr;
     output DAE.Type res;
@@ -4321,22 +3993,11 @@ package ComponentReference
     output DAE.ComponentRef outCref;
   end appendStringFirstIdent;
 
-  function expandArrayCref
-    input DAE.ComponentRef inCr;
-    input DAE.Dimensions dims;
-    output list<DAE.ComponentRef> outCrefs;
-  end expandArrayCref;
-
   function expandCref
     input DAE.ComponentRef inCref;
     input Boolean expandRecord;
     output list<DAE.ComponentRef> outCref;
   end expandCref;
-
-  function crefHasScalarSubscripts
-    input DAE.ComponentRef cr;
-    output Boolean hasScalarSubs;
-  end crefHasScalarSubscripts;
 
   function crefIsScalarWithAllConstSubs
     input DAE.ComponentRef inCref;
@@ -4383,11 +4044,6 @@ package ComponentReference
     output Absyn.Path outPath;
   end crefToPathIgnoreSubs;
 
-  function crefPrefixStart
-    input DAE.ComponentRef inCref;
-    output DAE.ComponentRef outCref;
-  end crefPrefixStart;
-
   function isStartCref
     input DAE.ComponentRef cr;
     output Boolean b;
@@ -4423,11 +4079,6 @@ package Expression
     output DAE.Exp cref;
   end crefExp;
 
-  function expCref
-    input DAE.Exp inExp;
-    output DAE.ComponentRef outComponentRef;
-  end expCref;
-
   function isConst
    input DAE.Exp inExp;
    output Boolean outBoolean;
@@ -4448,16 +4099,28 @@ package Expression
     output Boolean outContainsCall;
   end containsAnyCall;
 
-  function subscriptConstants
-    "returns true if all subscripts are known (i.e no cref) constant values (no slice or wholedim "
-    input list<DAE.Subscript> inSubs;
-    output Boolean areConstant;
-  end subscriptConstants;
-
   function typeof
     input DAE.Exp inExp;
     output DAE.Type outType;
   end typeof;
+
+  function sameArraySize
+    input DAE.Exp exp1;
+    input DAE.Exp exp2;
+    output Boolean same;
+  end sameArraySize;
+
+  function expandLets
+    input DAE.Exp exp;
+    output DAE.Exp outExp;
+  end expandLets;
+
+  function substituteLet
+    input String name;
+    input DAE.Exp binding;
+    input DAE.Exp body;
+    output DAE.Exp outBody;
+  end substituteLet;
 
   function isAtomic
     input DAE.Exp inExp;
@@ -4500,12 +4163,6 @@ package Expression
     output Boolean b;
   end isRecordType;
 
-  function expHasCrefName "Returns a true if the exp contains a cref that starts with the given name"
-    input DAE.Exp inExp;
-    input String name;
-    output Boolean hasCref;
-  end expHasCrefName;
-
   function anyExpHasCrefName "Returns a true if the exp contains a cref that starts with the given name"
     input list<DAE.Exp> inExps;
     input String name;
@@ -4516,11 +4173,6 @@ package Expression
     input DAE.Exp inExp;
     output Boolean outBoolean;
   end isPositiveOrZero;
-
-  function isCrefListWithEqualIdents
-    input list<DAE.Exp> iExpressions;
-    output Boolean oCrefWithEqualIdents;
-  end isCrefListWithEqualIdents;
 
   function expDimensions
     input DAE.Exp inExp;
@@ -4537,25 +4189,10 @@ package Expression
     output Boolean hasZeroDimension;
   end hasZeroDimension;
 
-  function expDimensionsList
-    input list<DAE.Exp> inDims;
-    output list<Integer> outValues;
-  end expDimensionsList;
-
-  function isMetaArray
-    input DAE.Exp inExp;
-    output Boolean outB;
-  end isMetaArray;
-
   function getClockInterval
     input DAE.ClockKind inClk;
     output DAE.Exp outIntvl;
   end getClockInterval;
-
-  function consToListIgnoreSharedLiteral
-    input DAE.Exp e1;
-    output DAE.Exp ee;
-  end consToListIgnoreSharedLiteral;
 
   function dimensionSizeExpHandleUnkown
   "Converts (extracts) a dimension to an expression.
@@ -4598,24 +4235,28 @@ package ExpressionBasics
     input DAE.Exp exp;
     output String outString;
   end printExpStr;
+
+  function dumpExpStr
+    input DAE.Exp exp;
+    input String stringDelimiter;
+    output String str;
+  end dumpExpStr;
+
+  function dumpCrefStr
+    input DAE.ComponentRef cref;
+    output String str;
+  end dumpCrefStr;
+
+  function dumpSubscriptStr
+    input DAE.Subscript subscript;
+    output String str;
+  end dumpSubscriptStr;
 end ExpressionBasics;
 
 package Config
-  function acceptMetaModelicaGrammar
-    output Boolean outBoolean;
-  end acceptMetaModelicaGrammar;
-
   function acceptParModelicaGrammar
     output Boolean outBoolean;
   end acceptParModelicaGrammar;
-
-  function acceptOptimicaGrammar
-    output Boolean outBoolean;
-  end acceptOptimicaGrammar;
-
-  function noProc
-    output Integer n;
-  end noProc;
 
   function getDefaultOpenCLDevice
   "Returns the id for the default OpenCL device to be used."
@@ -4634,12 +4275,20 @@ package Config
     output Boolean rust;
   end simCodeRustRuntime;
 
+  function simCodeLowered
+    output Boolean lowered;
+  end simCodeLowered;
+
   function simulationCodeTarget
   "@author: adrpo
-   returns: 'gcc' or 'msvc'
-   usage: omc [+target=gcc|msvc], default to 'gcc'."
+   returns: 'clang', 'msvc' or 'wsl'
+   usage: omc [--target=clang|msvc|wsl], default to 'clang'."
     output String outCodeTarget;
   end simulationCodeTarget;
+
+  function targetIsMinGWForMSVC
+    output Boolean b;
+  end targetIsMinGWForMSVC;
 
   function profileHtml
     output Boolean outBoolean;
@@ -4697,7 +4346,6 @@ package Flags
   constant DebugFlag USEMPI;
   constant DebugFlag RUNTIME_STATIC_LINKING;
   constant DebugFlag HARDCODED_START_VALUES;
-  constant DebugFlag OMC_RECORD_ALLOC_WORDS;
   constant DebugFlag OMC_RELOCATABLE_FUNCTIONS;
   constant DebugFlag HOMOTOPY_IN_RESIDUALS;
   constant DebugFlag NF_SCALARIZE;
@@ -4756,11 +4404,6 @@ package Flags
     output String outValue;
   end getConfigString;
 
-  function getConfigEnum
-    input ConfigFlag inFlag;
-    output Integer outValue;
-  end getConfigEnum;
-
   function getConfigStringList
     input ConfigFlag inFlag;
     output list<String> outValue;
@@ -4774,26 +4417,12 @@ package FlagsUtil
     output Boolean outOldValue;
   end set;
 
-  function configuredWithClang
-    output Boolean yes;
-  end configuredWithClang;
 end FlagsUtil;
 package Settings
   function getVersionNr
     output String outString;
   end getVersionNr;
 end Settings;
-
-package Patternm
-  function getValueCtor
-    input Integer ix;
-    output Integer ctor;
-  end getValueCtor;
-  function sortPatternsByComplexity
-    input list<DAE.Pattern> inPatterns;
-    output list<tuple<DAE.Pattern,Integer>> outPatterns;
-  end sortPatternsByComplexity;
-end Patternm;
 
 package Error
   function infoStr
@@ -4838,20 +4467,6 @@ end ElementSource;
 
 package DAEUtil
 
-  function statementsContainReturn
-    input list<DAE.Statement> stmts;
-    output Boolean b;
-  end statementsContainReturn;
-
-  function statementsContainTryBlock
-    input list<DAE.Statement> stmts;
-    output Boolean b;
-  end statementsContainTryBlock;
-
-  function typeExp
-    input DAE.Type tp;
-    output DAE.Exp exp;
-  end typeExp;
 end DAEUtil;
 
 package TypesDump
@@ -4870,37 +4485,15 @@ package Types
     input DAE.Type inType;
     output list<Integer> outIntegerLst;
   end getDimensionSizes;
-  function dimensionsKnown
-    input DAE.Type inType;
-    output Boolean outRes;
-  end dimensionsKnown;
-  function findVarIndex
-    input String id;
-    input list<DAE.Var> vars;
-    output Integer index;
-  end findVarIndex;
  function liftTypeWithDims
     input DAE.Type inType;
     input list<DAE.Dimension> inDimensionLst;
     output DAE.Type outType;
   end liftTypeWithDims;
- function unliftArray
-    input DAE.Type inType;
-    output DAE.Type outType;
-  end unliftArray;
-  function lookupIndexInMetaRecord
-    input list<DAE.Var> vars;
-    input String name;
-    output Integer index;
-  end lookupIndexInMetaRecord;
   function isArrayWithUnknownDimension
     input DAE.Type ty;
     output Boolean b;
   end isArrayWithUnknownDimension;
-  function getMetaRecordFields
-    input DAE.Type ty;
-    output list<DAE.Var> fields;
-  end getMetaRecordFields;
   function unboxedType
     input DAE.Type boxedType;
     output DAE.Type ty;

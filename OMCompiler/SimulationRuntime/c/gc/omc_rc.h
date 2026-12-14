@@ -68,18 +68,22 @@ void omc_rc_release(void *obj);
 /* Whether releasing `obj` would free it; always 0 on a collected heap. */
 int omc_rc_is_last(void *obj);
 
+#if defined(__wasm__)
+/* Frees the counted block whose count is at `rc`. */
+void omc_rc_free(mmc_uint_t *rc);
+#else
+static inline void omc_rc_free(mmc_uint_t *rc)
+{
+  free(rc);
+}
+#endif
+
 static inline mmc_uint_t* omc_rc_hdr(void *obj)
 {
   return ((mmc_uint_t*)obj) - 1;
 }
 
 /* A collected object has no count in front of it to touch. */
-#if defined(OMC_METAMODELICA_RUNTIME)
-
-static inline void* omc_rc_retain_inline(void *obj) { return obj; }
-static inline void omc_rc_release_inline(void *obj) { (void) obj; }
-
-#else
 
 static inline void* omc_rc_retain_inline(void *obj)
 {
@@ -97,12 +101,11 @@ static inline void omc_rc_release_inline(void *obj)
   if (obj) {
     mmc_uint_t *rc = omc_rc_hdr(obj);
     if (OMC_RC_LOAD(rc) != OMC_RC_IMMORTAL && OMC_RC_DEC(rc) == 0) {
-      free(rc);
+      omc_rc_free(rc);
     }
   }
 }
 
-#endif /* OMC_METAMODELICA_RUNTIME */
 
 #if defined(__cplusplus)
 } /* end extern "C" */

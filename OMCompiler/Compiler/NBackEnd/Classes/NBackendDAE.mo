@@ -1364,7 +1364,7 @@ protected
   algorithm
     try
       attributes := VariableAttributes.create(var.typeAttributes, var.ty, var.attributes, var.children, var.comment);
-      annotations := Annotations.create(var.comment, var.attributes);
+      annotations := Annotations.create(var.comment, var.attributes, var.name);
 
       // only change varKind if unset (Iterators are set before)
       var.backendinfo := match var.backendinfo
@@ -2107,9 +2107,18 @@ protected
     ComponentRef cref;
     Expression rhs, condition;
   algorithm
-    // traverse in reverse to create innermost first, the condition of the last branch is not needed
+    // traverse in reverse to create innermost first, the last branch has to be the else branch.
+    // with parameter conditions the else branch can be left out, then one of the branches is taken.
     branch_assignments := list(lowerWhenIfBranch(branch) for branch in listReverse(branches));
-    _ :: conditions := list(lowerWhenIfCondition(branch) for branch in listReverse(branches));
+    if List.all(branch_assignments, listEmpty) then
+      assignments := {};
+      return;
+    end if;
+    condition :: conditions := list(lowerWhenIfCondition(branch) for branch in listReverse(branches));
+    if not (Expression.isTrue(condition) or List.all(branches, isParameterBranch)) then
+      Error.addMessage(Error.INTERNAL_ERROR,{getInstanceName() + " failed because an if-equation inside a when-equation has no else branch."});
+      fail();
+    end if;
 
     // e.g. slices in one branch and the whole array in another one
     if not List.all(branch_assignments, function sameAssignedCrefs(other = listHead(branch_assignments))) then
@@ -2141,6 +2150,16 @@ protected
 
     assignments := UnorderedMap.toList(if_map);
   end lowerWhenIf;
+
+  function isParameterBranch
+    input FEquation.Branch branch;
+    output Boolean res;
+  algorithm
+    res := match branch
+      case FEquation.BRANCH() then branch.conditionVar <= NFPrefixes.Variability.PARAMETER;
+      else false;
+    end match;
+  end isParameterBranch;
 
   function lowerWhenIfCondition
     input FEquation.Branch branch;
@@ -2472,7 +2491,30 @@ public
 
     // get all iterators from the equation body
     Equation.map(eqn, function collectIterators(variables = variables, set = set));
+
+    // for-statements need their iterator even if the body does not use it
+    () := match eqn
+      case Equation.ALGORITHM() algorithm
+        for stmt in eqn.alg.statements loop
+          Statement.apply(stmt, function collectStatementIterator(variables = variables, set = set));
+        end for;
+      then ();
+      else ();
+    end match;
   end lowerEquationIterators;
+
+  function collectStatementIterator
+    input Statement stmt;
+    input VariablePointers variables;
+    input UnorderedSet<VariablePointer> set;
+  algorithm
+    () := match stmt
+      case Statement.FOR() algorithm
+        collectIterator(stmt.iterator, variables, set);
+      then ();
+      else ();
+    end match;
+  end collectStatementIterator;
 
   function lowerIterator
     input ComponentRef iterator;

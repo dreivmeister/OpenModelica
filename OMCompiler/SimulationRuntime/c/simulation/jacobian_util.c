@@ -28,7 +28,12 @@
 /*! File jacobian_util.c
  */
 
+#include <stdint.h>
 #include "jacobian_util.h"
+#include "simulation_input.h"
+
+#include <string.h>
+
 #include "options.h"
 #include "../util/omc_file.h"
 #include "eval_dep.h"
@@ -849,6 +854,192 @@ void addSparsePair(SPARSE_PAIRS* pairs, unsigned int col, unsigned int row)
 }
 
 /**
+ * @brief Mark the virtual columns of a pair buffer with an algebraic loop and empty it.
+ *
+ * @param pairs   Entries of the elements of the loop.
+ * @param vbase   First virtual index.
+ * @param nVirt   Number of virtual indices.
+ * @param vloop   Loop of each virtual index, see resolveLoopPairs.
+ * @param loop    Index of the loop.
+ */
+void markLoopPairs(SPARSE_PAIRS* pairs, unsigned int vbase, unsigned int nVirt, int* vloop, int loop)
+{
+  size_t i;
+  for (i = 0; i < pairs->size; i++) {
+    const unsigned int col = pairs->cols[i];
+    if (col >= vbase && col - vbase < nVirt) vloop[col - vbase] = loop;
+  }
+  pairs->size = 0;
+}
+
+typedef struct LOOP_INPUTS
+{
+  unsigned int* cols;
+  unsigned int size;
+  int state; /* 0: not resolved, 1: in progress, 2: resolved */
+} LOOP_INPUTS;
+
+static unsigned int loopFind(unsigned int* parent, unsigned int i)
+{
+  while (parent[i] != i) {
+    parent[i] = parent[parent[i]];
+    i = parent[i];
+  }
+  return i;
+}
+
+static int compareUint64(const void* a, const void* b)
+{
+  const uint64_t x = *(const uint64_t*) a, y = *(const uint64_t*) b;
+  return (x > y) - (x < y);
+}
+
+static size_t sortUniqueUint64(uint64_t* keys, size_t n)
+{
+  size_t i, m = 0;
+  qsort(keys, n, sizeof(uint64_t), compareUint64);
+  for (i = 0; i < n; i++) {
+    if (m == 0 || keys[i] != keys[m - 1]) keys[m++] = keys[i];
+  }
+  return m;
+}
+
+/* The columns of the inputs of the block with the given root: its own columns and
+ * the inputs of the blocks of other loops it uses. */
+static void resolveLoopInputs(unsigned int root, const uint64_t* direct, const size_t* start, unsigned int nCols,
+                              unsigned int* parent, LOOP_INPUTS* inputs)
+{
+  size_t i, n = 0, cap = 16;
+  uint64_t* cols;
+  LOOP_INPUTS* in = &inputs[root];
+
+  if (in->state != 0) return;
+  in->state = 1;
+  cols = (uint64_t*) malloc(cap * sizeof(uint64_t));
+  for (i = start[root]; i < start[root + 1]; i++) {
+    const unsigned int enc = (unsigned int) (direct[i] & 0xFFFFFFFFu);
+    const unsigned int* add = &enc;
+    unsigned int k, nAdd = 1;
+    if (enc >= nCols) {
+      const unsigned int other = loopFind(parent, enc - nCols);
+      resolveLoopInputs(other, direct, start, nCols, parent, inputs);
+      add = inputs[other].cols;
+      nAdd = inputs[other].size;
+    }
+    for (k = 0; k < nAdd; k++) {
+      if (n == cap) {
+        cap *= 2;
+        cols = (uint64_t*) realloc(cols, cap * sizeof(uint64_t));
+      }
+      cols[n++] = add[k];
+    }
+  }
+  n = sortUniqueUint64(cols, n);
+  in->cols = (unsigned int*) malloc((n ? n : 1) * sizeof(unsigned int));
+  for (i = 0; i < n; i++) in->cols[i] = (unsigned int) cols[i];
+  in->size = (unsigned int) n;
+  in->state = 2;
+  free(cols);
+}
+
+/**
+ * @brief Replace the variables of algebraic loops in a pair buffer by the inputs of their blocks.
+ *
+ * Columns and rows from vbase on are virtual: vbase + i is variable i of the loops. A
+ * row vbase + i holds the dependencies of an equation of the loop of variable i. The
+ * variables connected by the equations of the same loop form a block; an entry
+ * (vbase + i, row) of a real row becomes an entry for every input of the block of i.
+ * The result is sorted by column and row and has no duplicates.
+ *
+ * @param pairs   Entries, rewritten in place.
+ * @param nCols   Number of real columns.
+ * @param nRows   Number of real rows.
+ * @param vbase   First virtual index, at least nCols and nRows.
+ * @param nVirt   Number of virtual indices.
+ * @param vloop   Loop of each virtual index, negative if it belongs to no loop.
+ */
+void resolveLoopPairs(SPARSE_PAIRS* pairs, unsigned int nCols, unsigned int nRows, unsigned int vbase, unsigned int nVirt, const int* vloop)
+{
+  size_t i, nDirect = 0, nOut = 0, capOut;
+  unsigned int v;
+  unsigned int* parent = (unsigned int*) malloc((nVirt ? nVirt : 1) * sizeof(unsigned int));
+  size_t* start = (size_t*) calloc(nVirt + 1, sizeof(size_t));
+  uint64_t* direct = (uint64_t*) malloc((pairs->size ? pairs->size : 1) * sizeof(uint64_t));
+  LOOP_INPUTS* inputs = (LOOP_INPUTS*) calloc(nVirt ? nVirt : 1, sizeof(LOOP_INPUTS));
+  uint64_t* out;
+
+  for (v = 0; v < nVirt; v++) parent[v] = v;
+
+  /* blocks: the variables of a loop connected by its equations */
+  for (i = 0; i < pairs->size; i++) {
+    const unsigned int row = pairs->rows[i], col = pairs->cols[i];
+    if (row >= vbase && row - vbase < nVirt && col >= vbase && col - vbase < nVirt) {
+      const unsigned int r = row - vbase, c = col - vbase;
+      if (vloop[r] >= 0 && vloop[r] == vloop[c]) {
+        const unsigned int a = loopFind(parent, r), b = loopFind(parent, c);
+        if (a != b) parent[a] = b;
+      }
+    }
+  }
+
+  /* direct inputs of the blocks: real columns, or nCols + variable of another loop */
+  for (i = 0; i < pairs->size; i++) {
+    const unsigned int row = pairs->rows[i], col = pairs->cols[i];
+    unsigned int enc;
+    if (row < vbase || row - vbase >= nVirt || vloop[row - vbase] < 0) continue;
+    if (col < nCols) {
+      enc = col;
+    } else if (col >= vbase && col - vbase < nVirt && vloop[col - vbase] >= 0 && vloop[col - vbase] != vloop[row - vbase]) {
+      enc = nCols + (col - vbase);
+    } else {
+      continue;
+    }
+    direct[nDirect++] = ((uint64_t) loopFind(parent, row - vbase) << 32) | enc;
+  }
+  nDirect = sortUniqueUint64(direct, nDirect);
+  for (i = 0; i < nDirect; i++) start[(direct[i] >> 32) + 1]++;
+  for (v = 0; v < nVirt; v++) start[v + 1] += start[v];
+
+  /* the real entries, with the variables of loops replaced by the inputs of their blocks */
+  capOut = pairs->size;
+  out = (uint64_t*) malloc((capOut ? capOut : 1) * sizeof(uint64_t));
+  for (i = 0; i < pairs->size; i++) {
+    const unsigned int row = pairs->rows[i], col = pairs->cols[i];
+    const unsigned int* add = &col;
+    unsigned int k, nAdd = 1;
+    if (row >= nRows) continue;
+    if (col >= nCols) {
+      unsigned int root;
+      if (col < vbase || col - vbase >= nVirt || vloop[col - vbase] < 0) continue;
+      root = loopFind(parent, col - vbase);
+      resolveLoopInputs(root, direct, start, nCols, parent, inputs);
+      add = inputs[root].cols;
+      nAdd = inputs[root].size;
+    }
+    for (k = 0; k < nAdd; k++) {
+      if (nOut == capOut) {
+        capOut *= 2;
+        out = (uint64_t*) realloc(out, capOut * sizeof(uint64_t));
+      }
+      out[nOut++] = ((uint64_t) add[k] << 32) | row;
+    }
+  }
+  nOut = sortUniqueUint64(out, nOut);
+
+  pairs->size = 0;
+  for (i = 0; i < nOut; i++) {
+    addSparsePair(pairs, (unsigned int) (out[i] >> 32), (unsigned int) (out[i] & 0xFFFFFFFFu));
+  }
+
+  for (v = 0; v < nVirt; v++) free(inputs[v].cols);
+  free(inputs);
+  free(out);
+  free(direct);
+  free(start);
+  free(parent);
+}
+
+/**
  * @brief Build a CSC pattern from (column, row) entries and free the entries.
  *
  * Row indices keep the order in which they were added to their column.
@@ -1228,60 +1419,57 @@ void sortSparseColumns(SPARSE_PATTERN* sp, unsigned int nCols)
 }
 
 /**
- * @brief Opens sparsity pattern file
+ * @brief A copy of the sparsity pattern and coloring of a Jacobian.
  *
  * @param data        Runtime data struct.
  * @param threadData  Thread data for error handling.
- * @param filename    String for the filename.
- * @return FILE*      Pointer to sparsity pattern stream.
+ * @param name        The name of the Jacobian matrix.
+ * @return            The pattern, to free with freeSparsePattern.
  */
-FILE * openSparsePatternFile(DATA* data, threadData_t *threadData, const char* filename)
+SPARSE_PATTERN* omc_jacobian_sparsity(DATA* data, threadData_t *threadData, const char* name)
 {
-  FILE* pFile;
-  const char* fullPath = NULL;
+  const JACOBIAN_SPARSITY *j = findJacobianSparsity(data->modelData, name);
+  const SPARSE_PATTERN *p = j ? j->pattern : NULL;
+  SPARSE_PATTERN *copy;
+  if (!p) {
+    throwStreamPrint(threadData, "The init file has no sparsity pattern of the Jacobian %s.", name);
+  }
+  copy = allocSparsePattern(p->sizeCols, p->nnz, p->maxColors);
+  memcpy(copy->leadindex, p->leadindex, (p->sizeCols + 1) * sizeof(unsigned int));
+  memcpy(copy->index, p->index, p->nnz * sizeof(unsigned int));
+  memcpy(copy->colorCols, p->colorCols, p->sizeCols * sizeof(unsigned int));
+  return copy;
+}
 
-  if (omc_flag[FLAG_INPUT_PATH]) {
-    GC_asprintf(&fullPath, "%s/%s", omc_flagValue[FLAG_INPUT_PATH], filename);
-  } else if (data->modelData->resourcesDir) {
-    GC_asprintf(&fullPath, "%s/%s", data->modelData->resourcesDir, filename);
-  } else {
-    GC_asprintf(&fullPath, "%s", filename);
+NONLINEAR_PATTERN* copyNonlinearPattern(const NONLINEAR_PATTERN *p)
+{
+  NONLINEAR_PATTERN *copy;
+  if (!p) {
+    return NULL;
   }
-  pFile = omc_fopen(fullPath, "rb");
-  if (pFile == NULL) {
-    char path[2048];
-    snprintf(path, sizeof(path), "%s", fullPath);
-    omc_rc_release((void*) fullPath);
-    throwStreamPrint(threadData, "Could not open sparsity pattern file %s.", path);
-  }
-  omc_rc_release((void*) fullPath);
-  return pFile;
+  copy = allocNonlinearPattern(p->numberOfVars, p->numberOfEqns, p->numberOfNonlinear);
+  memcpy(copy->indexVar, p->indexVar, (p->numberOfVars + 1) * sizeof(unsigned int));
+  memcpy(copy->indexEqn, p->indexEqn, (p->numberOfEqns + 1) * sizeof(unsigned int));
+  memcpy(copy->columns, p->columns, p->numberOfNonlinear * sizeof(unsigned int));
+  memcpy(copy->rows, p->rows, p->numberOfNonlinear * sizeof(unsigned int));
+  return copy;
 }
 
 /**
- * @brief Reads one color of sparsity pattern and sets colorCols.
- *
- * @param threadData    Used for error handling.
- * @param pFile         Pointer to file stream.
- * @param colorCols     Array of column coloring.
- * @param color         Current color index.
- * @param length        Number of columns in color `color`.
+ * @brief A nonlinear pattern of the given sizes, as generateStaticNonlinearData allocates it.
  */
-void readSparsePatternColor(threadData_t* threadData, FILE * pFile, unsigned int* colorCols, unsigned int color, unsigned int length, unsigned int maxIndex)
+NONLINEAR_PATTERN* allocNonlinearPattern(unsigned int numberOfVars, unsigned int numberOfEqns,
+                                         unsigned int numberOfNonlinear)
 {
-  unsigned int i, index;
-  size_t count;
-
-  for (i = 0; i < length; i++) {
-    count = omc_fread(&index, sizeof(unsigned int), 1, pFile, FALSE);
-    if (count != 1) {
-      throwStreamPrint(threadData, "Error while reading color %u of sparsity pattern.", color);
-    }
-    if (index < 0 || index >= maxIndex) {
-      throwStreamPrint(threadData, "Error while reading color %u of sparsity pattern. Index %d out of bounds", color, index);
-    }
-    colorCols[index] = color;
-  }
+  NONLINEAR_PATTERN *p = (NONLINEAR_PATTERN*) malloc(sizeof(NONLINEAR_PATTERN));
+  p->numberOfVars = numberOfVars;
+  p->numberOfEqns = numberOfEqns;
+  p->numberOfNonlinear = numberOfNonlinear;
+  p->indexVar = (unsigned int*) malloc((numberOfVars + 1) * sizeof(unsigned int));
+  p->indexEqn = (unsigned int*) malloc((numberOfEqns + 1) * sizeof(unsigned int));
+  p->columns = (unsigned int*) malloc(numberOfNonlinear * sizeof(unsigned int));
+  p->rows = (unsigned int*) malloc(numberOfNonlinear * sizeof(unsigned int));
+  return p;
 }
 
 /**

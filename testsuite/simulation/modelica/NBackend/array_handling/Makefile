@@ -1,6 +1,10 @@
 TEST = ../../../../rtest -v
 
 TESTFILES = \
+resizableDummyBoxes.mos \
+sumArrayConstructor.mos \
+sumElementSolve.mos \
+emptyArrayReduction.mos \
 identityRealCast.mos \
 sumRecordArraySlice.mos \
 arrayEquationRowLoop.mos \
@@ -13,6 +17,11 @@ sparsityMatrixResidual.mos \
 forNestedElseIf.mos \
 forSliceRowMajor.mos \
 sliceRangeSparsity.mos \
+sparsityForArrayBody.mos \
+fillArrayConstructor.mos \
+mergedPipeSparsity.mos \
+mergedJunctionSparsity.mos \
+sparsityLiteralKeys.mos \
 sparsityScalarTemplates.mos \
 sparsityNegatedAlias.mos \
 raggedComponentArrays.mos \
@@ -50,12 +59,15 @@ entwinedOrder.mos \
 entwinedScalarAnchors.mos \
 entwinedOrderResizable.mos \
 entwinedIndependentElements.mos \
+entwinedSliceVariables.mos \
 resizableOverride.mos \
 resizableSizeDimension.mos \
 resizableDiffIteratorArray.mos \
 resizableOverrideDerived.mos \
+resizableFixedSize.mos \
 resizableAliasStart.mos \
 resizableStartSize.mos \
+resizableCvodeSparse.mos \
 resizablePartialLoops.mos \
 resizableArrayJacobian.mos \
 resizableMergedJacobian.mos \
@@ -77,11 +89,14 @@ literalConnects.mos \
 resizableSparseLoop.mos \
 resizableInputs.mos \
 resizableJacobianOffsets.mos \
+resizableInPlaceArrayOps.mos \
 resizableAlgebraicLoops.mos \
 resizableUnexpandedLoops.mos \
+resizableLoopIdentity.mos \
 resizableFill.mos \
 resizableStreams.mos \
 resizableEvaluate.mos \
+resizableNestedBinding.mos \
 resizableEvaluateAlias.mos \
 resizableStreamMixing.mos \
 resizableWholeSubscript.mos \

@@ -208,6 +208,23 @@ pub use openmodelica_sim_meta::lapack_dyn::*;
 #[cfg(all(feature = "mimalloc", not(feature = "jemalloc"), not(target_arch = "wasm32")))]
 unsafe extern "C" {
     fn mi_collect(force: bool);
+    fn mi_option_set(option: i32, value: std::ffi::c_long);
+}
+
+/// Under a limit on the address space, as library testing runs omc, mimalloc
+/// reserves its arenas in small steps: the default of 1 GiB and more left
+/// gigabytes reserved that the compile of a large model then lacked.
+#[cfg(all(feature = "mimalloc", not(feature = "jemalloc"), unix))]
+fn limit_arena_reserve() {
+    // `mi_option_arena_reserve`, in KiB.
+    const ARENA_RESERVE: i32 = 23;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut lim) } == 0 && lim.rlim_cur != libc::RLIM_INFINITY {
+        unsafe { mi_option_set(ARENA_RESERVE, 64 * 1024) };
+    }
 }
 
 /// Hand the pages a caught unwind freed back to the OS. Under jemalloc nothing
@@ -230,6 +247,8 @@ fn release_memory() {
 }
 
 fn set_revision() {
+    #[cfg(all(feature = "mimalloc", not(feature = "jemalloc"), unix))]
+    limit_arena_reserve();
     metamodelica::heap_limit::init();
     #[cfg(not(target_arch = "wasm32"))]
     metamodelica::heap_limit::set_release_fn(release_memory);
@@ -327,25 +346,7 @@ pub extern "C" fn omc_cli_run(argc: c_int, argv: *const *const c_char) -> c_int 
             }
         };
     }
-    let args: Vec<ArcStr> = if argv.is_null() || argc <= 0 {
-        Vec::new()
-    } else {
-        // Skip argv[0] (the program name), mirroring `args().skip(1)`.
-        (1..argc as isize)
-            .filter_map(|i| {
-                // SAFETY: caller guarantees `argv` holds `argc` valid (or null)
-                // NUL-terminated C strings.
-                let p = unsafe { *argv.offset(i) };
-                if p.is_null() {
-                    None
-                } else {
-                    let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
-                    Some(ArcStr::from(String::from_utf8_lossy(bytes)))
-                }
-            })
-            .collect()
-    };
-    let arglist: metamodelica::List<_> = args.into_iter().collect();
+    let arglist: metamodelica::List<_> = cli_args(argc, argv).into_iter().map(ArcStr::from).collect();
     openmodelica_util::System::set_exit_hook(prepare_exit);
     let status = catch_unwind(AssertUnwindSafe(|| openmodelica_backend_main::Main::main(arglist)));
     prepare_exit();
@@ -366,6 +367,32 @@ pub extern "C" fn omc_cli_run(argc: c_int, argv: *const *const c_char) -> c_int 
             1
         }
     }
+}
+
+/// `argv` without `argv[0]`, as `std::env::args().skip(1)` would give it. Null
+/// entries are skipped; a null `argv` is no arguments.
+#[cfg(not(target_arch = "wasm32"))]
+fn cli_args(argc: c_int, argv: *const *const c_char) -> Vec<String> {
+    if argv.is_null() || argc <= 0 {
+        return Vec::new();
+    }
+    (1..argc as isize)
+        .filter_map(|i| {
+            // SAFETY: caller guarantees `argv` holds `argc` valid (or null)
+            // NUL-terminated C strings.
+            let p = unsafe { *argv.offset(i) };
+            (!p.is_null()).then(|| String::from_utf8_lossy(unsafe { CStr::from_ptr(p) }.to_bytes()).into_owned())
+        })
+        .collect()
+}
+
+/// The entry point of the `omgendoc` launcher, with the same `argc`/`argv`
+/// contract as [`omc_cli_run`].
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn omgendoc_cli_run(argc: c_int, argv: *const *const c_char) -> c_int {
+    let args = cli_args(argc, argv);
+    catch_unwind(move || openmodelica_gendoc::cli_main(args)).unwrap_or(1)
 }
 
 /// Initialise the compiler runtime on the calling thread.

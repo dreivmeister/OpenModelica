@@ -46,6 +46,7 @@ public
 protected
   // OF imports
   import Absyn.Path;
+  import DAE;
 
   // NF
   import Algorithm = NFAlgorithm;
@@ -1132,7 +1133,7 @@ public
     end create;
 
     function isWasmTarget
-      output Boolean b = Config.simCodeTarget() == "wasm-jit" or Config.simCodeTarget() == "wasm";
+      output Boolean b = Config.simCodeTarget() == "wasm-jit";
     end isWasmTarget;
 
     function iterationOffset
@@ -1553,12 +1554,22 @@ public
       output Expression cond_true;
       output Expression cond_false;
     protected
-      Expression cond;
+      function logicNegateOrEnd
+        input Expression cond;
+        output Expression neg_cond;
+      algorithm
+        neg_cond := match cond
+          case Expression.END() then cond;  // FIXME what to do with END?
+          else Expression.logicNegateCheckType(cond);
+        end match;
+      end logicNegateOrEnd;
     algorithm
       (cond_true, cond_false) := match condition
+        local
+          Expression cond;
         case SOME(cond) then (Expression.LBINARY(cond, Operator.makeAnd(Type.BOOLEAN()), new_cond),
-          Expression.LBINARY(cond, Operator.makeAnd(Type.BOOLEAN()), Expression.logicNegate(new_cond)));
-        else (new_cond, Expression.logicNegate(new_cond));
+          Expression.LBINARY(cond, Operator.makeAnd(Type.BOOLEAN()), logicNegateOrEnd(new_cond)));
+        else (new_cond, logicNegateOrEnd(new_cond));
       end match;
     end updateCondition;
 

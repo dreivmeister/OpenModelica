@@ -6,9 +6,9 @@
 //! So this module allocates those arrays the way `model_help.c` does, and then
 //! builds a *region map* from the layout's address space onto them. Reading
 //! `sim_data + layout.pre_real_off + 8*i` reaches `simulationInfo->realVarsPre[i]`
-//! with no copying; where the two ABIs disagree on a width (a `modelica_integer`
-//! is 4 bytes in wasm and 8 here) the map converts, and the regions C has no
-//! home for (the driver's own scratch) fall through to a buffer this module owns.
+//! with no copying; where the two ABIs lay a value out differently the map
+//! converts, and the regions C has no home for (the driver's own scratch) fall
+//! through to a buffer this module owns.
 
 use core::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
 
@@ -96,8 +96,6 @@ pub fn extra(layout: &Layout, md: &MODEL_DATA) -> Extra {
 enum Backing {
     /// Byte-for-byte the same; `base` is the native start of the region.
     Direct(*mut u8),
-    /// 4-byte flat slots over 8-byte `modelica_integer`s.
-    WidenInt(*mut modelica_integer),
     /// `SAMPLE_INFO[i].start` / `.interval` behind flat `(f64, f64)` pairs.
     Samples(*mut SAMPLE_INFO),
     /// `BASECLOCK_DATA[i]` / `SUBCLOCK_DATA[i]` behind the driver's flat blocks:
@@ -134,9 +132,14 @@ pub struct RtData {
     /// `prof_dump`), past [`Extra`], sized for the model's function and block clocks.
     pub prof_off: u32,
     regions: Vec<Region>,
-    /// `[start, end)` of the real-variable region and its native base -- checked
-    /// before the region table, as almost every access lands here.
-    reals: (u32, u32, *mut u8),
+    /// Per 4-byte slot of the flat address space: which run of `plain` serves it.
+    /// The runs are the regions and the gaps between them, so a span whose first
+    /// and last slot name the same run lies in one backing.
+    slots: Vec<u16>,
+    /// Per run: the host address of flat address 0 for a `Direct` region or a gap
+    /// of `owned`, 0 for a backing that converts.
+    plain: Vec<usize>,
+    map: Option<openmodelica_sim_meta::driver::DirectMap>,
 }
 
 // The runtime is single-threaded; the pointers are the run's own C structures.
@@ -210,7 +213,35 @@ fn clock_io(
     Ok(())
 }
 
+/// `memcpy` without the call for the widths of a scalar.
+#[inline(always)]
+unsafe fn move_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    unsafe {
+        match len {
+            8 => dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned()),
+            4 => dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned()),
+            _ => core::ptr::copy_nonoverlapping(src, dst, len),
+        }
+    }
+}
+
 impl RtData {
+    /// The host bytes behind `[addr, addr + len)` when one plain backing holds
+    /// them all.
+    #[inline(always)]
+    fn plain_ptr(&self, addr: u32, len: usize) -> Option<*mut u8> {
+        let first = (addr / 4) as usize;
+        let last = (addr as usize + len.max(1) - 1) / 4;
+        let k = *self.slots.get(first)?;
+        if *self.slots.get(last)? != k {
+            return None;
+        }
+        match self.plain[k as usize] {
+            0 => None,
+            base => Some(base.wrapping_add(addr as usize) as *mut u8),
+        }
+    }
+
     /// The region `addr` falls in and its offset within it; `None` means the
     /// address belongs to the driver's own buffer.
     #[inline]
@@ -234,10 +265,10 @@ impl RtData {
     /// The native bytes behind `[addr, addr + len)` when they are stored as the
     /// layout has them, in one piece.
     fn span(&mut self, addr: u32, len: usize) -> Option<*mut u8> {
-        let end = addr as usize + len;
-        if addr >= self.reals.0 && end <= self.reals.1 as usize {
-            return Some(unsafe { self.reals.2.add((addr - self.reals.0) as usize) });
+        if let Some(p) = self.plain_ptr(addr, len) {
+            return Some(p);
         }
+        let end = addr as usize + len;
         match self.find(addr) {
             None => self.owned.get_mut(addr as usize..end).map(|s| s.as_mut_ptr()),
             Some((r, off)) => match r.backing {
@@ -259,20 +290,31 @@ impl RtData {
         self.write(to, &buf)
     }
 
+    /// The slot tables, for the driver to reach plain memory without a call.
+    pub fn direct_map(&self) -> Option<&openmodelica_sim_meta::driver::DirectMap> {
+        self.map.as_ref()
+    }
+
+    /// The host address of `[addr, addr + len)` when one plain backing holds it.
+    #[inline(always)]
+    pub fn host_ptr(&self, addr: u32, len: usize) -> Option<*mut u8> {
+        self.plain_ptr(addr, len)
+    }
+
     /// Read `buf.len()` bytes at flat address `addr`, converting on the way where
     /// the backing's width differs from the layout's.
-    #[inline]
+    #[inline(always)]
     pub fn read(&self, addr: u32, buf: &mut [u8]) -> Result<(), &'static str> {
-        if addr >= self.reals.0 && addr + buf.len() as u32 <= self.reals.1 {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.reals.2.add((addr - self.reals.0) as usize),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            };
+        if let Some(p) = self.plain_ptr(addr, buf.len()) {
+            unsafe { move_bytes(p, buf.as_mut_ptr(), buf.len()) };
             return Ok(());
         }
+        self.read_slow(addr, buf)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_slow(&self, addr: u32, buf: &mut [u8]) -> Result<(), &'static str> {
         let end = addr + buf.len() as u32;
         let cut = self.piece_end(addr, end);
         if cut < end {
@@ -290,16 +332,6 @@ impl RtData {
             Some((r, off)) => match r.backing {
                 Backing::Direct(base) => {
                     unsafe { core::ptr::copy_nonoverlapping(base.add(off as usize), buf.as_mut_ptr(), buf.len()) };
-                    Ok(())
-                }
-                Backing::WidenInt(base) => {
-                    if buf.len() % 4 != 0 || off % 4 != 0 {
-                        return Err("SimData integer read is not a whole number of 4-byte slots");
-                    }
-                    for (k, out) in buf.chunks_exact_mut(4).enumerate() {
-                        let v = unsafe { *base.add(off as usize / 4 + k) } as i32;
-                        out.copy_from_slice(&v.to_ne_bytes());
-                    }
                     Ok(())
                 }
                 Backing::Samples(base) => {
@@ -343,18 +375,18 @@ impl RtData {
     }
 
     /// [`RtData::read`]'s counterpart.
-    #[inline]
+    #[inline(always)]
     pub fn write(&mut self, addr: u32, buf: &[u8]) -> Result<(), &'static str> {
-        if addr >= self.reals.0 && addr + buf.len() as u32 <= self.reals.1 {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buf.as_ptr(),
-                    self.reals.2.add((addr - self.reals.0) as usize),
-                    buf.len(),
-                )
-            };
+        if let Some(p) = self.plain_ptr(addr, buf.len()) {
+            unsafe { move_bytes(buf.as_ptr(), p, buf.len()) };
             return Ok(());
         }
+        self.write_slow(addr, buf)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, addr: u32, buf: &[u8]) -> Result<(), &'static str> {
         let end = addr + buf.len() as u32;
         let cut = self.piece_end(addr, end);
         if cut < end {
@@ -376,16 +408,6 @@ impl RtData {
             Some((backing, off)) => match backing {
                 Backing::Direct(base) => {
                     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(off as usize), buf.len()) };
-                    Ok(())
-                }
-                Backing::WidenInt(base) => {
-                    if buf.len() % 4 != 0 || off % 4 != 0 {
-                        return Err("SimData integer write is not a whole number of 4-byte slots");
-                    }
-                    for (k, src) in buf.chunks_exact(4).enumerate() {
-                        let v = i32::from_ne_bytes(src.try_into().unwrap());
-                        unsafe { *base.add(off as usize / 4 + k) = v as modelica_integer };
-                    }
                     Ok(())
                 }
                 Backing::Samples(base) => {
@@ -526,14 +548,14 @@ fn set_lv_systems(data: *mut DATA, thread_data: *mut threadData_t, list: &str) {
 /// C's `initializeDataStruc`: allocate every array `DATA` points at. The values
 /// behind them are still the model's start attributes; nothing here evaluates an
 /// equation.
-pub fn initialize_data_struc(data: *mut DATA, _thread_data: *mut threadData_t) {
+pub fn initialize_data_struc(data: *mut DATA, thread_data: *mut threadData_t) {
     let md: &mut MODEL_DATA = unsafe { &mut *(*data).modelData };
     let si: &mut SIMULATION_INFO = unsafe { &mut *(*data).simulationInfo };
 
     // The size parameters of derived dimensions (N-1) need the start values, which
     // already hold the -override values, and are needed for the sizes.
     if let Some(f) = unsafe { (*(*data).callback).updateStructuralParameters } {
-        unsafe { f(data, _thread_data) };
+        unsafe { f(data, thread_data) };
     }
     array_index_maps(md, si);
 
@@ -612,6 +634,15 @@ pub fn initialize_data_struc(data: *mut DATA, _thread_data: *mut threadData_t) {
     si.relations = calloc(n_rel.max(1));
     si.relationsPre = calloc(n_rel.max(1));
     si.storedRelations = calloc(n_rel.max(1));
+    si.relationsSettled = calloc(n_rel.max(1));
+    si.relationsOutside = calloc(n_rel.max(1));
+    for i in 0..n_rel {
+        unsafe {
+            *si.relationsSettled.add(i) = -1;
+            *si.relationsOutside.add(i) = -1;
+        }
+    }
+    si.markRelationsOutside = 0;
     si.mathEventsValuePre = calloc((md.nMathEvents as usize).max(1));
     si.zeroCrossingIndex = calloc(n_zc.max(1));
     for i in 0..n_zc {
@@ -649,15 +680,11 @@ pub fn initialize_data_struc(data: *mut DATA, _thread_data: *mut threadData_t) {
     }
     if md.nLinearSystems > 0 {
         si.linearSystemData = calloc(md.nLinearSystems as usize);
-        if let Some(f) = cb.initialLinearSystem {
-            unsafe { f(md.nLinearSystems as c_int, si.linearSystemData) };
-        }
+        crate::support::linear_systems_from_init_file(data, thread_data);
     }
     if md.nNonLinearSystems > 0 {
         si.nonlinearSystemData = calloc(md.nNonLinearSystems as usize);
-        if let Some(f) = cb.initialNonLinearSystem {
-            unsafe { f(md.nNonLinearSystems as c_int, si.nonlinearSystemData) };
-        }
+        crate::support::nonlinear_systems_from_init_file(data, thread_data);
     }
     if md.nStateSets > 0 {
         si.stateSetData = calloc(md.nStateSets as usize);
@@ -890,6 +917,8 @@ pub fn free_data_struc(data: *mut DATA, thread_data: *mut threadData_t) {
     free(&mut si.relations);
     free(&mut si.relationsPre);
     free(&mut si.storedRelations);
+    free(&mut si.relationsSettled);
+    free(&mut si.relationsOutside);
     free(&mut si.mathEventsValuePre);
     free(&mut si.zeroCrossingIndex);
     free(&mut si.integerVarsOld);
@@ -943,7 +972,8 @@ pub fn free_data_struc(data: *mut DATA, thread_data: *mut threadData_t) {
     ] {
         free(p);
     }
-    // The generated `read_simulation_info` and `setupDataStruc`'s `GC_strdup`s.
+    // `read_experiment`'s, `omc_fmu_init_experiment`'s and `setupDataStruc`'s
+    // `GC_strdup`s.
     for p in [
         &mut si.solverMethod,
         &mut si.outputFormat,
@@ -1031,7 +1061,9 @@ pub fn build_rt(data: *mut DATA, thread_data: *mut threadData_t) -> RtData {
         owned: vec![0u8; (prof_off + prof_clocks(md) * 40) as usize],
         prof_off,
         regions: Vec::new(),
-        reals: (0, 0, core::ptr::null_mut()),
+        slots: Vec::new(),
+        plain: Vec::new(),
+        map: None,
     };
     build_regions(&mut rt);
     rt
@@ -1140,7 +1172,7 @@ fn layout_for(
         ),
         _ => (0, 0, 0),
     };
-    Layout::new(
+    let mut layout = Layout::new(
         n_states,
         n_real_alg,
         md.nParametersReal as u32,
@@ -1181,7 +1213,9 @@ fn layout_for(
         md.nDelayExpressions > 0 || md.nSpatialDistributions > 0,
         true,
         compiled_dae_mode,
-    )
+    );
+    layout.has_spatial_distribution = md.nSpatialDistributions > 0;
+    layout
 }
 
 /// A region whose backing is not [`Backing::Direct`]; separate from the `direct`
@@ -1254,6 +1288,13 @@ pub fn build_regions(rt: &mut RtData) {
     direct(l.relations_off, l.n_rel * 4, si.relations as *mut c_void);
     direct(l.stored_rel_off, l.n_rel * 4, si.storedRelations as *mut c_void);
     direct(l.relations_pre_off, l.n_rel * 4, si.relationsPre as *mut c_void);
+    direct(l.rel_settled_off, l.n_rel * 4, si.relationsSettled as *mut c_void);
+    direct(l.rel_outside_off, l.n_rel * 4, si.relationsOutside as *mut c_void);
+    direct(
+        l.mark_rel_outside_off,
+        4,
+        &mut si.markRelationsOutside as *mut c_int as *mut c_void,
+    );
     direct(l.mathevents_off, l.n_math * 8, si.mathEventsValuePre as *mut c_void);
     direct(l.zctol_off, 8, &raw mut crate::support::tolZC as *mut c_void);
     direct(l.nls_fail_off, 4, &raw mut crate::nls::NLS_FAIL_SLOT as *mut c_void);
@@ -1341,19 +1382,19 @@ pub fn build_regions(rt: &mut RtData) {
         regions.push(Region {
             start: l.int_off,
             end: l.int_off + n_int * 4,
-            backing: Backing::WidenInt(sd0.integerVars),
+            backing: Backing::Direct(sd0.integerVars as *mut u8),
         });
         regions.push(Region {
             start: l.pre_int_off,
             end: l.pre_int_off + n_int * 4,
-            backing: Backing::WidenInt(si.integerVarsPre),
+            backing: Backing::Direct(si.integerVarsPre as *mut u8),
         });
     }
     if md.nParametersInteger > 0 {
         regions.push(Region {
             start: l.iparam_off,
             end: l.iparam_off + md.nParametersInteger as u32 * 4,
-            backing: Backing::WidenInt(si.integerParameter),
+            backing: Backing::Direct(si.integerParameter as *mut u8),
         });
     }
     if l.n_samples > 0 {
@@ -1390,8 +1431,56 @@ pub fn build_regions(rt: &mut RtData) {
     }
 
     regions.sort_by_key(|r| r.start);
-    rt.reals = (REAL_OFF, REAL_OFF + n_real * 8, sd0.realVars as *mut u8);
     rt.regions = regions;
+    index_slots(rt);
+}
+
+/// [`RtData::slots`] and [`RtData::plain`] for the current regions. Left empty,
+/// which sends every access the long way, if a region is not slot-aligned or the
+/// runs do not fit a `u16`.
+fn index_slots(rt: &mut RtData) {
+    rt.slots.clear();
+    rt.plain.clear();
+    rt.map = None;
+    let n = rt.owned.len() / 4;
+    let owned = rt.owned.as_mut_ptr() as usize;
+    let mut slots = vec![0u16; n];
+    let mut plain: Vec<usize> = Vec::new();
+    let mut at = 0usize;
+    for r in &rt.regions {
+        let (s, e) = (r.start as usize / 4, r.end as usize / 4);
+        if r.start % 4 != 0 || r.end % 4 != 0 || s < at {
+            return;
+        }
+        // Past the buffer: the slots stop before it.
+        if e > n {
+            slots.truncate(s);
+            break;
+        }
+        if s > at {
+            slots[at..s].fill(plain.len() as u16);
+            plain.push(owned);
+        }
+        slots[s..e].fill(plain.len() as u16);
+        plain.push(match r.backing {
+            Backing::Direct(base) => (base as usize).wrapping_sub(r.start as usize),
+            _ => 0,
+        });
+        at = e;
+    }
+    if at < slots.len() {
+        slots[at..].fill(plain.len() as u16);
+        plain.push(owned);
+    }
+    if plain.len() <= u16::MAX as usize && !slots.is_empty() {
+        rt.slots = slots;
+        rt.plain = plain;
+        rt.map = Some(openmodelica_sim_meta::driver::DirectMap {
+            slots: rt.slots.as_ptr(),
+            n_slots: rt.slots.len(),
+            plain: rt.plain.as_ptr(),
+        });
+    }
 }
 
 /// `allocateArrayIndexMaps` + `computeVarIndices` + the reverse maps.
@@ -1451,6 +1540,7 @@ fn array_index_maps(md: &mut MODEL_DATA, si: &mut SIMULATION_INFO) {
                     *out.add(s) = array_index_t {
                         array_idx: a,
                         dim_idx: k,
+                        ..core::mem::zeroed()
                     }
                 };
             }

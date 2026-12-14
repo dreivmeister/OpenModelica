@@ -190,9 +190,7 @@ pub fn initialize_linear_systems(data: *mut DATA, thread_data: *mut threadData_t
             ls.solverData[0] = Box::into_raw(scratch) as *mut c_void;
         }
 
-        if let Some(f) = ls.initializeStaticLSData {
-            unsafe { f(data, thread_data, ls, 1) };
-        }
+        crate::support::initialize_static_ls_data(data, thread_data, ls);
     }
     unsafe {
         omc_ls_inline = !(omclog::active(omclog::LS)
@@ -700,6 +698,7 @@ fn solve_total_pivot(
     if omclog::active(omclog::LS_V) {
         log_vector_tp("SOLUTION:", &b[..size]);
     }
+    let mut ok = true;
     let mut residual_norm = None;
     if ls.method == 1 {
         // The step is added to the old solution, then the inner equations run at
@@ -709,7 +708,19 @@ fn solve_total_pivot(
         }
         let mut res = vec![0.0f64; size.max(1)];
         residual(data, thread_data, ls, aux_x, &mut res);
-        residual_norm = Some(res[..size].iter().map(|v| v * v).sum::<f64>().sqrt());
+        let norm = res[..size].iter().map(|v| v * v).sum::<f64>().sqrt();
+        residual_norm = Some(norm);
+        if norm.is_nan() {
+            ls.numberOfFailures += 1;
+            omclog::warning_with_limit!(
+                omclog::LS,
+                ls.numberOfFailures as u64,
+                unsafe { (*(*data).simulationInfo).maxWarnDisplays as u64 },
+                "Failed to solve linear system of equations (no. {eq}) at time {time:.6}. Residual norm is {}.",
+                omclog::g(norm, 0, 15),
+            );
+            ok = false;
+        }
     } else {
         for i in 0..size {
             unsafe { *aux_x.add(i) = b[i] };
@@ -718,7 +729,7 @@ fn solve_total_pivot(
     if omclog::active(omclog::LS_V) {
         log_solution(data, ls, residual_norm, aux_x, 6);
     }
-    true
+    ok
 }
 
 /// One call of the torn system's residual function at `x`.
@@ -727,11 +738,7 @@ fn residual(data: *mut DATA, thread_data: *mut threadData_t, ls: &LINEAR_SYSTEM_
         crate::throw(thread_data, "the torn linear system has no residual function");
     };
     let flag: c_int = 0;
-    let mut user = RESIDUAL_USERDATA {
-        data,
-        threadData: thread_data,
-        solverData: core::ptr::null_mut(),
-    };
+    let mut user = RESIDUAL_USERDATA::new(data, thread_data);
     unsafe { f(&mut user, x, out.as_mut_ptr(), &flag) };
 }
 
@@ -771,7 +778,7 @@ fn log_matrix(stream: omclog::Stream, name: &str, a: &[f64], n: usize) {
 
 /// `[i] name = x[i]` for each iteration variable, at `%.<prec>g`.
 fn log_vars(data: *mut DATA, ls: &LINEAR_SYSTEM_DATA, x: *const f64, prec: i32) {
-    let vars = crate::info_json::equation_vars(data, ls.equationIndex as u32);
+    let vars = crate::equation_info::equation_vars(data, ls.equationIndex as u32);
     for i in 0..ls.size.max(0) as usize {
         let name = vars.get(i).map_or("", String::as_str);
         omclog::info!(
@@ -795,7 +802,7 @@ fn log_solution(data: *mut DATA, ls: &LINEAR_SYSTEM_DATA, residual_norm: Option<
         ),
         None => omclog::info(omclog::LS_V, true, "Solution x:"),
     }
-    let num_var = crate::info_json::equation_vars(data, ls.equationIndex as u32).len();
+    let num_var = crate::equation_info::equation_vars(data, ls.equationIndex as u32).len();
     omclog::info!(omclog::LS_V, false, "System {} numVars {num_var}.", ls.equationIndex);
     log_vars(data, ls, x, prec);
     omclog::close(omclog::LS_V);
@@ -862,11 +869,7 @@ fn solve_lapack(
             .copy_from_slice(unsafe { core::slice::from_raw_parts(aux_x, size) });
         sd.b.fill(0.0);
         let flag: c_int = 1;
-        let mut user = RESIDUAL_USERDATA {
-            data,
-            threadData: thread_data,
-            solverData: core::ptr::null_mut(),
-        };
+        let mut user = RESIDUAL_USERDATA::new(data, thread_data);
         let residual = ls.residualFunc;
         match residual {
             Some(f) => unsafe { f(&mut user, sd.work.as_ptr(), sd.b.as_mut_ptr(), &flag) },
@@ -918,11 +921,7 @@ fn solve_lapack(
         }
         sd.work.fill(0.0);
         let flag: c_int = 1;
-        let mut user = RESIDUAL_USERDATA {
-            data,
-            threadData: thread_data,
-            solverData: core::ptr::null_mut(),
-        };
+        let mut user = RESIDUAL_USERDATA::new(data, thread_data);
         let residual = ls.residualFunc;
         if let Some(f) = residual {
             unsafe { f(&mut user, aux_x as *const f64, sd.work.as_mut_ptr(), &flag) };

@@ -39,6 +39,7 @@
 
 #include "../simulation/solver/solver_main.h"
 #include "../simulation/jacobian_util.h"
+#include "../simulation/simulation_input.h"
 #include "../util/omc_fmu_init.h"
 #include "../util/omc_fmu_paramdeps.h"
 #include "../util/omc_mmap.h"
@@ -615,7 +616,7 @@ fmiXBoolean isCategoryLogged(ModelInstance *comp, int categoryIndex)
 
 static void omc_assert_fmi_common(threadData_t *threadData, fmiXStatus status, int categoryIndex, FILE_INFO info, const char *msg, va_list args)
 {
-  ModelInstance* c = threadData ? (ModelInstance*) threadData->localRoots[LOCAL_ROOT_FMI_DATA] : NULL;
+  ModelInstance* c = threadData ? (ModelInstance*) threadData->fmiComponent : NULL;
   char str[2048];
   if (c && !isCategoryLogged(c, categoryIndex)) {
     return;
@@ -702,7 +703,7 @@ static void (*messageFunctionNext)(int type, int stream, FILE_INFO info, int ind
 static void messageFunctionFMI(int type, int stream, FILE_INFO info, int indentNext, char *msg, int subline, const int *indexes)
 {
   threadData_t *threadData = (threadData_t*)pthread_getspecific(mmc_thread_data_key);
-  ModelInstance* c = threadData ? (ModelInstance*) threadData->localRoots[LOCAL_ROOT_FMI_DATA] : NULL;
+  ModelInstance* c = threadData ? (ModelInstance*) threadData->fmiComponent : NULL;
   if (c && c->fmuData && c->fmuData->simulationInfo && c->fmuData->simulationInfo->noThrowAsserts &&
       stream == OMC_LOG_ASSERT && type == OMC_LOG_TYPE_INFO && !c->_held_assert[0]) {
     if (info.lineStart) {
@@ -719,7 +720,7 @@ static void messageFunctionFMI(int type, int stream, FILE_INFO info, int indentN
 static void omc_terminate_fmi(FILE_INFO info, const char *msg, ...)
 {
   threadData_t *threadData = (threadData_t*)pthread_getspecific(mmc_thread_data_key);
-  ModelInstance* c = threadData ? (ModelInstance*) threadData->localRoots[LOCAL_ROOT_FMI_DATA] : NULL;
+  ModelInstance* c = threadData ? (ModelInstance*) threadData->fmiComponent : NULL;
   const char *str;
   va_list ap;
   va_start(ap, msg);
@@ -925,6 +926,14 @@ static void applyTunableParameters(ModelInstance *comp)
   }
 }
 
+static fmiXStatus spatialHistoryError(ModelInstance* comp, const char* func)
+{
+  fmiXStatus status = comp->state == model_state_me_continuous_time_mode ? fmiXDiscard : fmiXError;
+  FILTERED_LOG(comp, status, LOG_FMIX_CALL, "%s: spatialDistribution transport history exhausted at time %.15g; use smaller integration steps.",
+               func, comp->fmuData->localData[0]->timeValue)
+  return status;
+}
+
 fmiXStatus internalEventUpdate(fmiXComponent c, fmiXEventInfo* eventInfo)
 {
   int i, done=0;
@@ -953,6 +962,7 @@ fmiXStatus internalEventUpdate(fmiXComponent c, fmiXEventInfo* eventInfo)
      * iteration the master drives, not one pass of it, so `_event_found` and
      * `needToReThrow` accumulate over the passes and are settled by the last. */
     holdAsserts(comp, 1);
+    spatialDistributionNeedsHistory(comp->fmuData, TRUE);
     applyTunableParameters(comp);
     if (comp->_tunable_applied) {
       eventInfo->nominalsOfContinuousStatesChanged = fmiXTrue;
@@ -970,6 +980,10 @@ fmiXStatus internalEventUpdate(fmiXComponent c, fmiXEventInfo* eventInfo)
       /* the update below raises the same violation again */
       comp->_held_assert_logged |= comp->fmuData->simulationInfo->needToReThrow;
       holdAsserts(comp, 1);
+    }
+    if (comp->fmuData->modelData->nSpatialDistributions > 0 && !comp->_event_found) {
+      evalDAEModeContinuous(comp);
+      if (storeSpatialDistributionStep(comp->fmuData, threadData)) goto event_update_cleanup;
     }
     syncRet = handleTimersFMI(comp->fmuData, comp->threadData, comp->fmuData->localData[0]->timeValue, &nextTimerDefined, &nextTimerActivationTime);
     if (syncRet != 0) {
@@ -1042,6 +1056,10 @@ fmiXStatus internalEventUpdate(fmiXComponent c, fmiXEventInfo* eventInfo)
     }
     FILTERED_LOG(comp, fmiXOK, LOG_FMIX_CALL, "internalEventUpdate: newDiscreteStatesNeeded %s",eventInfo->newDiscreteStatesNeeded?"true":"false");
 
+    if (comp->fmuData->modelData->nSpatialDistributions > 0 && !eventInfo->newDiscreteStatesNeeded) {
+      evalDAEModeContinuous(comp);
+      if (storeSpatialDistributionStep(comp->fmuData, threadData)) goto event_update_cleanup;
+    }
 
     /* TODO: check the event iteration for relation
      * in FMI import and export. This is an workaround,
@@ -1095,6 +1113,8 @@ fmiXStatus internalEventUpdate(fmiXComponent c, fmiXEventInfo* eventInfo)
 
     done=1;
 
+event_update_cleanup:
+  ;
   /* catch */
   OMC_CATCH_INTERNAL(simulationJumpBuffer)
   if (OMC_ERROR_RAISED()) { OMC_ERROR_CLEAR(); done = 0; }
@@ -1116,6 +1136,7 @@ fmiXStatus internalEventUpdate(fmiXComponent c, fmiXEventInfo* eventInfo)
     return fmiXOK;
   }
 
+  if (spatialDistributionNeedsHistory(comp->fmuData, FALSE)) return spatialHistoryError(comp, "internalEventUpdate");
   FILTERED_LOG(comp, fmiXError, LOG_FMIX_CALL, "internalEventUpdate: terminated by an assertion.")
   comp->_need_update = 1;
   DAE_MODE_CHANGED(comp);
@@ -1250,20 +1271,24 @@ fmiXStatus updateIfNeeded(ModelInstance *comp, const char *func)
       /* As in simulationUpdate, a violated assert() is held (needToReThrow);
        * completedIntegratorStep turns it into an event, Event Mode evaluates live. */
       holdAsserts(comp, (comp->state & (model_state_me_continuous_time_mode | model_state_cs_step_in_progress | model_state_cs_step_complete)) != 0);
+      spatialDistributionNeedsHistory(comp->fmuData, TRUE);
       applyTunableParameters(comp);
       comp->fmuData->callback->functionODE(comp->fmuData, comp->threadData);
       evalDAEModeContinuous(comp);
+      if (OMC_ERROR_RAISED()) goto update_cleanup;
       overwriteOldSimulationData(comp->fmuData);
       comp->fmuData->callback->functionAlgebraics(comp->fmuData, comp->threadData);
+      if (OMC_ERROR_RAISED()) goto update_cleanup;
       comp->fmuData->callback->output_function(comp->fmuData, comp->threadData);
       comp->fmuData->callback->function_storeDelayed(comp->fmuData, comp->threadData);
-      comp->fmuData->callback->function_storeSpatialDistribution(comp->fmuData, threadData);
       storePreValues(comp->fmuData);
       releaseAsserts(comp);
     }
     comp->_need_update = 0;
     success = 1;
 
+update_cleanup:
+    ;
     /* CATCH */
     OMC_CATCH_INTERNAL(simulationJumpBuffer)
     threadData->mmc_jumper = old_jmp;
@@ -1272,6 +1297,7 @@ fmiXStatus updateIfNeeded(ModelInstance *comp, const char *func)
     releaseAsserts(comp);
     if (!success)
     {
+      if (spatialDistributionNeedsHistory(comp->fmuData, FALSE)) return spatialHistoryError(comp, func);
       FILTERED_LOG(comp, fmiXError, LOG_FMIX_CALL, "%s: terminated by an assertion.", func)
       // TODO: Check if fmiXError or fmiXDiscard should be returned
       return fmiXError;
@@ -1451,7 +1477,7 @@ ModelInstance* FMIX(Instantiate)(fmiXString instanceName, OMC_FmuType fmuType, f
 
   comp->threadData = threadData;
   comp->fmuData = fmudata;
-  threadData->localRoots[LOCAL_ROOT_FMI_DATA] = comp;
+  threadData->fmiComponent = comp;
 
   // set all categories to on or off. SetDebugLogging should be called to choose specific categories.
   for (i = 0; i < NUMBER_OF_CATEGORIES; i++) {
@@ -1503,6 +1529,7 @@ ModelInstance* FMIX(Instantiate)(fmiXString instanceName, OMC_FmuType fmuType, f
     free(comp);
     return NULL;
   }
+  readModelSizes(comp->fmuData->modelData, &omc_fmu_init_bin(init)->model);
   comp->paramDeps = omc_fmu_paramdeps_load(comp->fmuData->modelData);
   if (comp->paramDeps->error[0]) {
     INSTANTIATE_ERROR(FMIX_STR "Instantiate: %s", comp->paramDeps->error);
@@ -1529,6 +1556,7 @@ ModelInstance* FMIX(Instantiate)(fmiXString instanceName, OMC_FmuType fmuType, f
    */
   omc_fmu_init_experiment(init, comp->fmuData->simulationInfo);
   allocModelDataVars(comp->fmuData->modelData, FALSE, comp->threadData);
+  readStaticModelData(comp->fmuData->modelData, omc_fmu_init_bin(init));
   scalarAllocArrayAttributes(comp->fmuData->modelData);
   if (comp->fmuData->callback->updateStructuralParameters) {
     comp->fmuData->callback->updateStructuralParameters(comp->fmuData, comp->threadData);
@@ -1987,10 +2015,12 @@ fmiXStatus FMIX(Reset)(fmiXComponent c)
     comp->state = model_state_error;
     return fmiXError;
   }
+  readModelSizes(comp->fmuData->modelData, &omc_fmu_init_bin(init)->model);
   if (modelDataVarsFreed) {
     /* deInitializeDataStruc freed the var data arrays; re-allocate them before they are
      * initialized and filled again, mirroring Instantiate. */
     allocModelDataVars(comp->fmuData->modelData, FALSE, comp->threadData);
+    readStaticModelData(comp->fmuData->modelData, omc_fmu_init_bin(init));
     scalarAllocArrayAttributes(comp->fmuData->modelData);
     if (comp->fmuData->callback->updateStructuralParameters) {
       comp->fmuData->callback->updateStructuralParameters(comp->fmuData, comp->threadData);
@@ -2088,8 +2118,8 @@ fmiXStatus FMIX(GetReal)(fmiXComponent c, const fmiXValueReference vr[], size_t 
     return fmiXError;
 
 #if NUMBER_OF_REALS > 0
-  if (updateIfNeeded(comp, FMIX_STR "GetReal") != fmiXOK)
-    return fmiXError;
+  fmiXStatus status = updateIfNeeded(comp, FMIX_STR "GetReal");
+  if (status != fmiXOK) return status;
 #endif
 
   for (i = 0; i < nvr; i++)
@@ -3021,11 +3051,16 @@ fmiXStatus internal_CompletedIntegratorStep(fmiXComponent c, const char *func, f
   OMC_TRY_INTERNAL(simulationJumpBuffer)
     threadData->mmc_jumper = threadData->simulationJumpBuffer;
     holdAsserts(comp, 1);
+    spatialDistributionNeedsHistory(comp->fmuData, TRUE);
+    if (comp->fmuData->modelData->nSpatialDistributions > 0)
+      comp->fmuData->callback->functionODE(comp->fmuData, threadData);
     evalDAEModeContinuous(comp);
+    if (OMC_ERROR_RAISED()) goto completed_step_cleanup;
     comp->fmuData->callback->functionAlgebraics(comp->fmuData, comp->threadData);
+    if (OMC_ERROR_RAISED()) goto completed_step_cleanup;
     comp->fmuData->callback->output_function(comp->fmuData, comp->threadData);
     comp->fmuData->callback->function_storeDelayed(comp->fmuData, comp->threadData);
-    comp->fmuData->callback->function_storeSpatialDistribution(comp->fmuData, threadData);
+    if (comp->fmuData->callback->function_storeSpatialDistribution(comp->fmuData, threadData)) goto completed_step_cleanup;
     storePreValues(comp->fmuData);
     releaseAsserts(comp);
     *enterEventMode = fmiXFalse;
@@ -3053,6 +3088,8 @@ fmiXStatus internal_CompletedIntegratorStep(fmiXComponent c, const char *func, f
     overwriteOldSimulationData(comp->fmuData);
     comp->_need_update = 1;
     done=1;
+completed_step_cleanup:
+  ;
   /* catch */
   OMC_CATCH_INTERNAL(simulationJumpBuffer)
   if (OMC_ERROR_RAISED()) { OMC_ERROR_CLEAR(); done = 0; }
@@ -3068,6 +3105,10 @@ fmiXStatus internal_CompletedIntegratorStep(fmiXComponent c, const char *func, f
     return fmiXOK;
   }
 
+  if (spatialDistributionNeedsHistory(comp->fmuData, FALSE)) {
+    FILTERED_LOG(comp, fmiXError, LOG_FMIX_CALL, "%s: spatialDistribution transport history exhausted at an accepted step.", func)
+    return fmiXError;
+  }
   FILTERED_LOG(comp, fmiXError, LOG_FMIX_CALL, "%s: terminated by an assertion.", func)
   return fmiXError;
 }
@@ -3148,9 +3189,10 @@ fmiXStatus internalGetDerivatives(fmiXComponent c, const char *func, fmiXReal de
     holdAsserts(comp, (comp->state & (model_state_me_continuous_time_mode | model_state_cs_step_in_progress | model_state_cs_step_complete)) != 0);
     if (comp->_need_update)
     {
+      spatialDistributionNeedsHistory(comp->fmuData, TRUE);
       comp->fmuData->callback->functionODE(comp->fmuData, comp->threadData);
       evalDAEModeContinuous(comp);
-      overwriteOldSimulationData(comp->fmuData);
+      if (!OMC_ERROR_RAISED()) overwriteOldSimulationData(comp->fmuData);
     }
     releaseAsserts(comp);
 
@@ -3173,6 +3215,7 @@ fmiXStatus internalGetDerivatives(fmiXComponent c, const char *func, fmiXReal de
   if (done) {
     return fmiXOK;
   }
+  if (spatialDistributionNeedsHistory(comp->fmuData, FALSE)) return spatialHistoryError(comp, func);
   FILTERED_LOG(comp, fmiXError, LOG_FMIX_CALL, "%s: terminated by an assertion.", func)
   return fmiXError;
 }
@@ -3206,9 +3249,10 @@ fmiXStatus internalGetEventIndicators(fmiXComponent c, const char *func, fmiXRea
     holdAsserts(comp, (comp->state & (model_state_me_continuous_time_mode | model_state_cs_step_in_progress | model_state_cs_step_complete)) != 0);
     if (comp->_need_update)
     {
+      spatialDistributionNeedsHistory(comp->fmuData, TRUE);
       comp->fmuData->callback->functionODE(comp->fmuData, comp->threadData);
       evalDAEModeContinuous(comp);
-      comp->_need_update = 0;
+      if (!OMC_ERROR_RAISED()) comp->_need_update = 0;
     }
     releaseAsserts(comp);
     comp->fmuData->callback->function_ZeroCrossings(comp->fmuData, comp->threadData, comp->fmuData->simulationInfo->zeroCrossings);
@@ -3228,6 +3272,7 @@ fmiXStatus internalGetEventIndicators(fmiXComponent c, const char *func, fmiXRea
   if (done) {
     return fmiXOK;
   }
+  if (spatialDistributionNeedsHistory(comp->fmuData, FALSE)) return spatialHistoryError(comp, func);
   FILTERED_LOG(comp, fmiXOK, LOG_FMIX_CALL, "%s: terminated by an assertion.", func)
   return fmiXError;
 }
@@ -3459,6 +3504,7 @@ static fmiXStatus doStepInternal(ModelInstance* c, fmiXReal currentCommunication
   OMC_TRY_INTERNAL(simulationJumpBuffer)
     threadData->mmc_jumper = threadData->simulationJumpBuffer;
 
+  spatialDistributionNeedsHistory(comp->fmuData, TRUE);
   eventInfo.newDiscreteStatesNeeded           = fmiXFalse;
   eventInfo.terminateSimulation               = fmiXFalse;
   eventInfo.nominalsOfContinuousStatesChanged = fmiXFalse;
@@ -3763,6 +3809,11 @@ static fmiXStatus doStepInternal(ModelInstance* c, fmiXReal currentCommunication
 doStep_cleanup:
   if (OMC_ERROR_RAISED()) { OMC_ERROR_CLEAR(); done = 0; }
   threadData->mmc_jumper = old_jmp;
+
+  if ((!done || status >= fmiXError) && spatialDistributionNeedsHistory(comp->fmuData, 0)) {
+    FILTERED_LOG(comp, fmiXError, LOG_STATUSERROR, FMIX_STR "DoStep: spatialDistribution transport history exhausted at time %.15g. Restart the simulation with smaller communication steps.",
+                 comp->fmuData->localData[0]->timeValue)
+  }
 
   if (!done && status == fmiXOK)
   {

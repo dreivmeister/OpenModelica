@@ -43,10 +43,10 @@ pub(super) fn compile_stmt(ctx: &mut FnCtx, stmt: &DAE::Statement) -> Result<()>
             ctx.emit(we::Instruction::End); // block
             Ok(())
         }
+        // Only a function has a `return`.
         S::STMT_RETURN { .. } => {
-            release_heap_locals(ctx)?;
-            push_outputs(ctx)?;
-            ctx.emit(we::Instruction::Return);
+            let level = ctx.native_fn.as_ref().map_or(0, |f| f.return_level);
+            ctx.branch_to(level);
             Ok(())
         }
         S::STMT_NORETCALL { exp, .. } => emit_noretcall(ctx, exp),
@@ -64,7 +64,7 @@ pub(super) fn compile_stmt(ctx: &mut FnCtx, stmt: &DAE::Statement) -> Result<()>
                 return Err("CodegenWasmJit: reinit of something other than a variable");
             };
             compile_assign(ctx, var, value)?;
-            emit_reinit_note(ctx, componentRef)
+            c_runtime::emit_reinit_note(ctx, componentRef)
         }
         S::STMT_FOR {
             iter,
@@ -94,7 +94,18 @@ pub(super) fn compile_stmt(ctx: &mut FnCtx, stmt: &DAE::Statement) -> Result<()>
             statementLst,
             elseWhen,
             ..
-        } => compile_stmt_when(ctx, conditions, statementLst, elseWhen),
+        } => {
+            // The C templates run a when-statement only in a discrete call,
+            // and drop it outside the simulation context.
+            if ctx.native_fn.is_none() && ctx.sim()?.c_context != super::c_data::CContext::Simulation {
+                return Ok(());
+            }
+            c_runtime::emit_discrete_call(ctx)?;
+            ctx.emit(we::Instruction::If(we::BlockType::Empty));
+            compile_stmt_when(ctx, conditions, statementLst, elseWhen)?;
+            ctx.emit(we::Instruction::End);
+            Ok(())
+        }
         other => {
             crate::CodegenWasmJit::record_error(format!(
                 "CodegenWasmJit: statement not yet supported: {}",
@@ -175,7 +186,6 @@ fn stmt_kind(stmt: &DAE::Statement) -> &'static str {
         S::STMT_BREAK { .. } => "STMT_BREAK",
         S::STMT_CONTINUE { .. } => "STMT_CONTINUE",
         S::STMT_ARRAY_INIT { .. } => "STMT_ARRAY_INIT",
-        S::STMT_FAILURE { .. } => "STMT_FAILURE",
     }
 }
 
@@ -250,7 +260,100 @@ pub(super) fn compile_for(
     {
         return compile_for_counting_range(ctx, iter, range, body, sty);
     }
+    if let DAE::Exp::RANGE { .. } = range
+        && let Ok(SigTy::Real) = sig_ty_quiet(ty)
+    {
+        return compile_for_real_range(ctx, iter, range, body);
+    }
     compile_for_array(ctx, iter, range, body)
+}
+
+/// `algStmtForRange_impl` of a Real range: nothing for an empty range, else
+/// `for (i = start; in_range_real(i, start, stop); i += step)`.
+fn compile_for_real_range(
+    ctx: &mut FnCtx,
+    iter: &ArcStr,
+    range: &DAE::Exp,
+    body: &List<metamodelica::Ref<DAE::Statement>>,
+) -> Result<()> {
+    use we::Instruction as I;
+    let DAE::Exp::RANGE { start, step, stop, .. } = range else {
+        return Err("CodegenWasmJit: for-loop over non-range expression not supported");
+    };
+    let [start_l, step_l, stop_l] = [(); 3].map(|()| ctx.alloc_temp(WTy::F64));
+    let w = compile_exp(ctx, start)?;
+    coerce(ctx, w, WTy::F64);
+    ctx.emit(I::LocalSet(start_l));
+    match step {
+        Some(e) => {
+            let w = compile_exp(ctx, e)?;
+            coerce(ctx, w, WTy::F64);
+        }
+        None => ctx.emit(I::F64Const(1.0f64.into())),
+    }
+    ctx.emit(I::LocalSet(step_l));
+    let w = compile_exp(ctx, stop)?;
+    coerce(ctx, w, WTy::F64);
+    ctx.emit(I::LocalSet(stop_l));
+    if step.is_some() {
+        ctx.emit(I::LocalGet(step_l));
+        ctx.emit(I::F64Const(0.0f64.into()));
+        ctx.emit(I::F64Eq);
+        ctx.emit(I::If(we::BlockType::Empty));
+        emit_zero_step(ctx)?;
+        ctx.emit(I::End);
+    }
+    // `(step > 0 && start > stop) || (step < 0 && start < stop)`: empty.
+    let compare = |ctx: &mut FnCtx, step_cmp: I<'static>, range_cmp: I<'static>| {
+        ctx.emit(I::LocalGet(step_l));
+        ctx.emit(I::F64Const(0.0f64.into()));
+        ctx.emit(step_cmp);
+        ctx.emit(I::LocalGet(start_l));
+        ctx.emit(I::LocalGet(stop_l));
+        ctx.emit(range_cmp);
+        ctx.emit(I::I32And);
+    };
+    compare(ctx, I::F64Gt, I::F64Gt);
+    compare(ctx, I::F64Lt, I::F64Lt);
+    ctx.emit(I::I32Or);
+    ctx.emit(I::I32Eqz);
+    ctx.emit(I::If(we::BlockType::Empty));
+    let it = ctx.alloc_temp(WTy::F64);
+    let prev = ctx.locals.insert(iter.to_string(), (it, SigTy::Real));
+    ctx.emit(I::LocalGet(start_l));
+    ctx.emit(I::LocalSet(it));
+    ctx.emit(I::Block(we::BlockType::Empty));
+    let break_level = ctx.ctrl_depth;
+    ctx.emit(I::Loop(we::BlockType::Empty));
+    // `in_range_real(i, start, stop)`.
+    let within = |ctx: &mut FnCtx, low: u32, high: u32| {
+        ctx.emit(I::LocalGet(it));
+        ctx.emit(I::LocalGet(low));
+        ctx.emit(I::F64Ge);
+        ctx.emit(I::LocalGet(it));
+        ctx.emit(I::LocalGet(high));
+        ctx.emit(I::F64Le);
+        ctx.emit(I::I32And);
+    };
+    within(ctx, start_l, stop_l);
+    within(ctx, stop_l, start_l);
+    ctx.emit(I::LocalGet(start_l));
+    ctx.emit(I::LocalGet(stop_l));
+    ctx.emit(I::F64Le);
+    ctx.emit(I::Select);
+    ctx.emit(I::I32Eqz);
+    ctx.emit(I::BrIf(1));
+    compile_loop_body(ctx, break_level, body)?;
+    ctx.emit(I::LocalGet(it));
+    ctx.emit(I::LocalGet(step_l));
+    ctx.emit(I::F64Add);
+    ctx.emit(I::LocalSet(it));
+    ctx.emit(I::Br(0));
+    ctx.emit(I::End); // loop
+    ctx.emit(I::End); // block
+    ctx.emit(I::End); // if
+    restore_local(ctx, iter, prev);
+    Ok(())
 }
 
 /// The counter-loop lowering for a scalar counting range (see [`compile_for`]).
@@ -327,47 +430,55 @@ pub(super) fn compile_for_array(
         return Err("CodegenWasmJit: for-loop over a multi-dimensional array not yet supported");
     }
     let elem = (*elem).clone();
-    // Evaluate the iterable to an owned array handle.
-    compile_exp(ctx, range)?;
-    let arr_t = ctx.alloc_temp(WTy::I32);
-    ctx.emit(we::Instruction::LocalSet(arr_t));
-    // n = total element count; k = 1-based counter.
-    let n = ctx.alloc_temp(WTy::I32);
-    ctx.emit(we::Instruction::LocalGet(arr_t));
-    ctx.emit(we::Instruction::Call(rt_index("rt_array_total")?));
-    ctx.emit(we::Instruction::LocalSet(n));
-    let k = ctx.alloc_temp(WTy::I32);
-    ctx.emit(we::Instruction::I32Const(1));
-    ctx.emit(we::Instruction::LocalSet(k));
-    let it = ctx.alloc_temp(elem.wty());
-    let prev = ctx.locals.insert(iter.to_string(), (it, elem.clone()));
-    if elem.is_heap() {
-        ctx.borrowed_locals.push(it);
-    }
+    compile_for_c_array(ctx, iter, range, body, elem)
+}
 
-    // block { loop { k>n -> br 1; it = arr[k]; block { body }; k++; br 0 } }
-    ctx.emit(we::Instruction::Block(we::BlockType::Empty));
+/// `algStmtForGeneric_impl` of a C model: the iterator takes the elements of
+/// the array one after the other.
+fn compile_for_c_array(
+    ctx: &mut FnCtx,
+    iter: &ArcStr,
+    range: &DAE::Exp,
+    body: &List<metamodelica::Ref<DAE::Statement>>,
+    elem: SigTy,
+) -> Result<()> {
+    use c_arrays::{A, call};
+    use we::Instruction as I;
+    if !matches!(elem, SigTy::Real | SigTy::Int | SigTy::Bool | SigTy::Str) {
+        return Err("CodegenNative: for-loop over an array of this type not lowered");
+    }
+    let arr = c_arrays::compile_array(ctx, range)?;
+    let n = ctx.alloc_temp(WTy::I32);
+    ctx.emit(I::LocalGet(arr));
+    ctx.emit(I::I32Const(1));
+    ctx.emit(call("omc_array_size_p", &[A::P, A::I], Some(A::I)));
+    ctx.emit(I::LocalSet(n));
+    let k = ctx.alloc_temp(WTy::I32);
+    ctx.emit(I::I32Const(0));
+    ctx.emit(I::LocalSet(k));
+    let it = ctx.alloc_temp(elem.vty());
+    let prev = ctx.locals.insert(iter.to_string(), (it, elem.clone()));
+    ctx.emit(I::Block(we::BlockType::Empty));
     let break_level = ctx.ctrl_depth;
-    ctx.emit(we::Instruction::Loop(we::BlockType::Empty));
-    ctx.emit(we::Instruction::LocalGet(k));
-    ctx.emit(we::Instruction::LocalGet(n));
-    ctx.emit(we::Instruction::I32GtS);
-    ctx.emit(we::Instruction::BrIf(1));
-    // it = arr[k] (borrowed; the array outlives the loop).
-    ctx.emit(we::Instruction::LocalGet(arr_t));
-    ctx.emit(we::Instruction::LocalGet(k));
-    emit_elem_ptr(ctx, &elem)?;
-    elem_load(ctx, &elem);
-    ctx.emit(we::Instruction::LocalSet(it));
+    ctx.emit(I::Loop(we::BlockType::Empty));
+    ctx.emit(I::LocalGet(k));
+    ctx.emit(I::LocalGet(n));
+    ctx.emit(I::I32GeS);
+    ctx.emit(I::BrIf(1));
+    ctx.emit(I::LocalGet(arr));
+    ctx.emit(Op::PtrLoad(c_arrays::data_off()));
+    ctx.emit(I::LocalGet(k));
+    ctx.emit(Op::PtrIndex(c_arrays::elem_size(&elem)));
+    ctx.emit(c_runtime::scalar_load(elem.vty(), 0));
+    ctx.emit(I::LocalSet(it));
+    ctx.emit(I::LocalGet(k));
+    ctx.emit(I::I32Const(1));
+    ctx.emit(I::I32Add);
+    ctx.emit(I::LocalSet(k));
     compile_loop_body(ctx, break_level, body)?;
-    ctx.emit(we::Instruction::LocalGet(k));
-    ctx.emit(we::Instruction::I32Const(1));
-    ctx.emit(we::Instruction::I32Add);
-    ctx.emit(we::Instruction::LocalSet(k));
-    ctx.emit(we::Instruction::Br(0));
-    ctx.emit(we::Instruction::End); // loop
-    ctx.emit(we::Instruction::End); // block
-    release_temp_array(ctx, arr_t)?;
+    ctx.emit(I::Br(0));
+    ctx.emit(I::End); // loop
+    ctx.emit(I::End); // block
     restore_local(ctx, iter, prev);
     Ok(())
 }
@@ -388,7 +499,7 @@ pub(super) fn emit_value_const(ctx: &mut FnCtx, v: &Values::Value, wty: WTy) -> 
             ctx.emit(we::Instruction::F64Const(real.into_inner().into()));
             WTy::F64
         }
-        other => return Err("CodegenWasmJit: unsupported reduction default value"),
+        _other => return Err("CodegenWasmJit: unsupported reduction default value"),
     };
     coerce(ctx, from, wty);
     Ok(())

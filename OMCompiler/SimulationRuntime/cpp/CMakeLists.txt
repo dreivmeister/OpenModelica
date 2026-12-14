@@ -25,6 +25,13 @@ set(CMAKE_INSTALL_BINDIR ${CMAKE_INSTALL_LIBDIR})
 # CPP headers are installed in include/omc/cpp for now.
 set(CMAKE_INSTALL_INCLUDEDIR ${CMAKE_INSTALL_INCLUDEDIR}/cpp)
 
+# The libraries one level below the lib directory find OpenBLAS there.
+if(APPLE)
+  list(APPEND CMAKE_INSTALL_RPATH "@loader_path/..")
+else()
+  list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/..")
+endif()
+
 set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME simrtcpp)
 
 # Coverage instrumentation (-DOM_ENABLE_COVERAGE=ON), applied directory-wide so
@@ -65,7 +72,6 @@ target_compile_definitions(OMCppConfig INTERFACE USE_LOGGER)
 add_subdirectory(SimCoreFactory)
 add_subdirectory(Core)
 add_subdirectory(Solver)
-add_subdirectory(FMU)
 add_subdirectory(FMU2)
 add_subdirectory(FMU3)
 
@@ -98,7 +104,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/LibrariesConfig.h.in ${CMAKE_CURRENT_
 
 
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/LibrariesConfig.h
-        TYPE INCLUDE)
+        DESTINATION ${OM_INSTALL_ARCH_INCLUDEDIR}/cpp)
 
 # This folder contains only one file right now. Something should be done about it.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/Include/

@@ -9,6 +9,7 @@ adjoint_jacobian4_evaluation.mos \
 adjoint_jacobian5.mos \
 symbolicJacobianEvaluation.mos \
 allTheBuildins.mos \
+atan2Derivative.mos \
 diff_subs.mos \
 arrayDiff.mos \
 powerArrayJacobian.mos \
@@ -36,6 +37,7 @@ integerEnumDerivative.mos \
 recordCallAdjoint.mos \
 scalarCallAdjoint.mos \
 reductionAdjointScope.mos \
+higherFunctionDerivative.mos \
 
 # test that currently fail. Move up when fixed.
 # Run make failingtest

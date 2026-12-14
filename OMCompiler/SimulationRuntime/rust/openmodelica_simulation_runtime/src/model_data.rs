@@ -1,37 +1,132 @@
-//! `read_input_xml` + `allocModelDataVars`: fills `MODEL_DATA` from the model's
-//! `<prefix>_init.xml`.
+//! C's `read_input` + `allocModelDataVars`: fills `MODEL_DATA` from the model's
+//! `<prefix>_init.bin`, read into attribute maps by `init_bin`.
 //!
 //! The generated C carries only the counts of *array* variables; the names,
-//! attributes, start values and alias structure live in the XML beside the
-//! executable, which the C runtime reads with expat. This is the same read, with
-//! the same defaults and the same ordering (`rSta`, `rDer`, `rAlg`, then the
-//! parameters), so a model sees identical `modelData` under either runtime.
+//! attributes, start values and alias structure live in the init file. This is
+//! the same read as C's, with the same defaults and the same ordering (`rSta`,
+//! `rDer`, `rAlg`, then the parameters), so a model sees identical `modelData`
+//! under either runtime.
 
 use core::ffi::{c_char, c_int, c_long, c_void};
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+use omc_init as init;
 
 use crate::abi::*;
 
-/// One `<ScalarVariable>`, as the attribute soup C keeps it in: the element's own
-/// attributes plus the typed child's (`<Real start=".."/>`) and the `<Dimension>`
-/// entries, flattened into one map the way C's expat handler builds it.
+/// One `<ScalarVariable>`: its attributes as the text C's expat handler reads,
+/// the element's own, the typed child's (`<Real start=".."/>`) and the
+/// `<Dimension>` entries.
 pub struct XmlVar {
-    pub attrs: HashMap<String, String>,
+    var: init::Variable,
+    /// The start value `-override` gave.
+    start: Option<String>,
 }
 
 impl XmlVar {
-    fn get(&self, key: &str) -> &str {
-        self.attrs.get(key).map_or("", |s| s.as_str())
+    pub fn new(var: init::Variable) -> Self {
+        XmlVar { var, start: None }
+    }
+
+    /// The text of attribute `key`, "" where C's reader finds none.
+    pub fn get(&self, key: &str) -> Cow<'_, str> {
+        let v = &self.var;
+        let flag = |f: u16| Cow::Borrowed(if v.has(f) { "true" } else { "false" });
+        let given = |b: bool, s: &'static str| Cow::Borrowed(if b { s } else { "" });
+        let values = |values: &[init::Value]| match values.is_empty() {
+            true => Cow::Borrowed(""),
+            false => Cow::Owned(init::values_plain_text(values, v.has(init::ARRAY))),
+        };
+        match key {
+            "name" => Cow::Borrowed(&v.name),
+            "description" => Cow::Borrowed(&v.description),
+            "fileName" => Cow::Borrowed(&v.file_name),
+            "unit" => Cow::Borrowed(&v.unit),
+            "displayUnit" => Cow::Borrowed(&v.display_unit),
+            "declaredType" if v.base_type == init::ENUMERATION => Cow::Borrowed(&v.declared_type),
+            "valueReference" => Cow::Owned(v.value_reference.to_string()),
+            "alias" => Cow::Borrowed(["noAlias", "alias", "negatedAlias"][v.alias as usize]),
+            "aliasVariable" if v.alias != init::NO_ALIAS => Cow::Borrowed(&v.alias_variable),
+            "inputIndex" if v.input_index != -1 => Cow::Owned(v.input_index.to_string()),
+            "classIndex" => Cow::Owned(v.class_index.max(0).to_string()),
+            "classType" => Cow::Borrowed(init::CLASS_TYPES[v.class_type as usize]),
+            "startLine" => Cow::Owned(v.start_line.to_string()),
+            "startColumn" => Cow::Owned(v.start_column.to_string()),
+            "endLine" => Cow::Owned(v.end_line.to_string()),
+            "endColumn" => Cow::Owned(v.end_column.to_string()),
+            "variability" => Cow::Borrowed(init::VARIABILITY[v.variability as usize]),
+            "causality" => Cow::Borrowed(init::CAUSALITY[v.causality as usize]),
+            "hideResult" => Cow::Borrowed(["", "false", "true"][v.hide_result as usize]),
+            "isDiscrete" => flag(init::DISCRETE),
+            "isValueChangeable" => flag(init::VALUE_CHANGEABLE),
+            "isProtected" => flag(init::PROTECTED),
+            "isEncrypted" => flag(init::ENCRYPTED),
+            "initNonlinear" => flag(init::INIT_NONLINEAR),
+            "fileWritable" => flag(init::FILE_WRITABLE),
+            "startFromEquation" => given(v.has(init::START_FROM_EQUATION), "true"),
+            "fixed" if v.base_type != init::EXTERNAL_OBJECT => flag(init::FIXED),
+            "useNominal" if v.base_type == init::REAL => flag(init::USE_NOMINAL),
+            "relativeQuantity" => given(v.base_type == init::REAL && v.has(init::RELATIVE_QUANTITY), "true"),
+            "num_dimensions" if !v.dimensions.is_empty() => Cow::Owned(v.dimensions.len().to_string()),
+            "start" => match &self.start {
+                Some(s) => Cow::Borrowed(s),
+                None => values(&v.start),
+            },
+            "min" => values(&v.min),
+            "max" => values(&v.max),
+            "nominal" => values(&v.nominal),
+            _ => match key.strip_prefix("dim-").and_then(|k| k.split_once('-')) {
+                Some((i, which)) => {
+                    let d = i
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| v.dimensions.get(i.wrapping_sub(1)));
+                    match (d, which) {
+                        (Some(init::Dimension::Size(n)), "start") => Cow::Owned(n.to_string()),
+                        (Some(init::Dimension::ValueReference(r)), "valueReference") => Cow::Owned(r.to_string()),
+                        _ => Cow::Borrowed(""),
+                    }
+                }
+                None => Cow::Borrowed(""),
+            },
+        }
+    }
+
+    /// `-override`'s start value.
+    fn set_start(&mut self, value: String) {
+        self.start = Some(value);
+    }
+
+    /// The typed values of `start`, `min`, `max` or `nominal`; `None` for an
+    /// overridden start, which is text.
+    fn values(&self, key: &str) -> Option<&[init::Value]> {
+        match key {
+            "start" if self.start.is_some() => None,
+            "start" => Some(&self.var.start),
+            "min" => Some(&self.var.min),
+            "max" => Some(&self.var.max),
+            "nominal" => Some(&self.var.nominal),
+            _ => None,
+        }
+    }
+
+    /// The values of `key` as `typed` converts them, where it converts them
+    /// all; else the text C's reader parses.
+    fn typed<T>(&self, key: &str, typed: impl Fn(&init::Value) -> Option<T>) -> Result<Vec<T>, Cow<'_, str>> {
+        self.values(key)
+            .and_then(|values| values.iter().map(typed).collect())
+            .ok_or_else(|| self.get(key))
     }
 }
 
-/// What the XML says, grouped the way `read_input_xml` consumes it. The default is
-/// what an FMU has instead: the generated `<Model>_read_input_fmu` fills
-/// `MODEL_DATA` directly.
+/// What the init file says, grouped the way C's `read_input` consumes it. The
+/// default is what an FMU has instead: its `resources/<prefix>_init.bin`
+/// (util/omc_fmu_init.c) fills `MODEL_DATA` directly.
 #[derive(Default)]
 pub struct InitXml {
-    /// `classType` -> variables, each at its `classIndex`.
-    pub groups: HashMap<String, Vec<Option<XmlVar>>>,
+    /// Per `classType` of `CLASS_TYPES` its variables, each at its `classIndex`.
+    pub groups: [Vec<Option<XmlVar>>; init::CLASS_TYPES.len()],
     /// The `fmiModelDescription` attributes.
     pub md: HashMap<String, String>,
     /// The `DefaultExperiment` attributes.
@@ -42,7 +137,10 @@ pub struct InitXml {
 
 impl InitXml {
     pub fn group(&self, class_type: &str) -> &[Option<XmlVar>] {
-        self.groups.get(class_type).map_or(&[], |v| v.as_slice())
+        match init::CLASS_TYPES.iter().position(|c| *c == class_type) {
+            Some(k) => &self.groups[k],
+            None => &[],
+        }
     }
     pub fn md(&self, key: &str) -> &str {
         self.md.get(key).map_or("", |s| s.as_str())
@@ -53,90 +151,48 @@ impl InitXml {
     /// The enumeration type a variable declares, if it has one.
     pub fn enumeration(&self, class_type: &str, index: usize) -> Option<openmodelica_sim_meta::Enumeration> {
         let v = self.group(class_type).get(index)?.as_ref()?;
-        let name = v.attrs.get("declaredType")?;
-        let literals = self.enumerations.get(name)?.clone();
+        let name = v.get("declaredType");
+        let literals = self.enumerations.get(&*name)?.clone();
         Some(openmodelica_sim_meta::Enumeration {
-            name: name.clone(),
+            name: name.into_owned(),
             literals,
         })
     }
 }
 
-pub fn parse(path: &str) -> Result<InitXml, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    parse_str(&text)
+/// C's `read_input`: the file `-f` names, else `<prefix>_init.bin` in
+/// `-inputPath`, the FMU's resources or the working directory.
+pub fn load_init(md: &MODEL_DATA) -> Result<InitXml, String> {
+    let file = read_init_file(md)?;
+    crate::support::set_static_data(&file);
+    Ok(crate::init_bin::convert(file))
 }
 
-pub fn parse_str(text: &str) -> Result<InitXml, String> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| format!("cannot parse the init XML: {e}"))?;
-    let root = doc.root_element();
-    let md: HashMap<String, String> = root
-        .attributes()
-        .map(|a| (a.name().to_string(), a.value().to_string()))
-        .collect();
-    let mut experiment = HashMap::new();
-    let mut groups: HashMap<String, Vec<Option<XmlVar>>> = HashMap::new();
-    let mut enumerations = HashMap::new();
-
-    for node in root.children().filter(|n| n.is_element()) {
-        match node.tag_name().name() {
-            "DefaultExperiment" => {
-                experiment = node
-                    .attributes()
-                    .map(|a| (a.name().to_string(), a.value().to_string()))
-                    .collect();
-            }
-            "TypeDefinitions" => {
-                for ty in node.children().filter(|n| n.has_tag_name("SimpleType")) {
-                    let literals = ty
-                        .descendants()
-                        .filter(|n| n.has_tag_name("Item"))
-                        .map(|n| n.attribute("name").unwrap_or_default().to_string())
-                        .collect();
-                    enumerations.insert(ty.attribute("name").unwrap_or_default().to_string(), literals);
-                }
-            }
-            "ModelVariables" => {
-                for sv in node.children().filter(|n| n.is_element()) {
-                    let mut attrs: HashMap<String, String> = sv
-                        .attributes()
-                        .map(|a| (a.name().to_string(), a.value().to_string()))
-                        .collect();
-                    let mut dims = 0usize;
-                    for child in sv.children().filter(|n| n.is_element()) {
-                        // `<Real start=".." fixed=".."/>` and `<Dimension .../>`.
-                        if child.tag_name().name() == "Dimension" {
-                            dims += 1;
-                            for a in child.attributes() {
-                                attrs.insert(format!("dim-{dims}-{}", a.name()), a.value().to_string());
-                            }
-                        } else {
-                            for a in child.attributes() {
-                                attrs.insert(a.name().to_string(), a.value().to_string());
-                            }
-                        }
-                    }
-                    if dims > 0 {
-                        attrs.insert("num_dimensions".into(), dims.to_string());
-                    }
-                    let class_type = attrs.get("classType").cloned().unwrap_or_default();
-                    let class_index: usize = attrs.get("classIndex").and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let slot = groups.entry(class_type).or_default();
-                    if slot.len() <= class_index {
-                        slot.resize_with(class_index + 1, || None);
-                    }
-                    slot[class_index] = Some(XmlVar { attrs });
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(InitXml {
-        groups,
-        md,
-        experiment,
-        enumerations,
+/// The file `-f` names, else `<prefix>_init.bin` in `-inputPath`, the FMU's
+/// resources or the working directory.
+pub fn init_file_path(md: &MODEL_DATA) -> String {
+    let prefix = cstr(md.modelFilePrefix);
+    let flag =
+        |ix: usize| unsafe { (crate::support::omc_flag[ix] != 0).then(|| cstr(crate::support::omc_flagValue[ix])) };
+    flag(FLAG_F).unwrap_or_else(|| match flag(FLAG_INPUT_PATH) {
+        Some(dir) => format!("{dir}/{prefix}_init.bin"),
+        None if !md.resourcesDir.is_null() => format!("{}/{prefix}_init.bin", cstr(md.resourcesDir)),
+        None => format!("{prefix}_init.bin"),
     })
+}
+
+pub fn read_init_file(md: &MODEL_DATA) -> Result<omc_init::InitFile, String> {
+    let path = init_file_path(md);
+    crate::equation_info::set_init_file(&path);
+    let init = omc_init::InitFile::read(&path)?;
+    let model_guid = cstr(md.modelGUID);
+    if init.model.guid != model_guid {
+        return Err(format!(
+            "GUID: {} from input data file does not match the GUID compiled in the model: {model_guid}",
+            init.model.guid
+        ));
+    }
+    Ok(init)
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +209,8 @@ pub fn read_real(s: &str, default: f64) -> f64 {
 }
 
 /// C's `read_value_long`, an `atol`: the leading integer of the text, so an
-/// Integer written as `2.0` reads 2 and anything else 0.
+/// Integer written as `2.0` reads 2 and anything else 0. A value outside 32 bits
+/// keeps its low 32 bits, as C's conversion of the `long` does.
 pub fn read_long(s: &str, default: modelica_integer) -> modelica_integer {
     match s {
         "" => default,
@@ -167,7 +224,7 @@ pub fn read_long(s: &str, default: modelica_integer) -> modelica_integer {
                 .map(|(i, c)| i + c.len_utf8())
                 .last()
                 .unwrap_or(0);
-            t[..end].parse().unwrap_or(0)
+            t[..end].parse::<i64>().map_or(0, |v| v as modelica_integer)
         }
     }
 }
@@ -179,8 +236,8 @@ pub fn read_bool(s: &str) -> c_int {
 /// C's `REAL_MIN`/`REAL_MAX` attribute defaults.
 const REAL_MIN: f64 = -f64::MAX;
 const REAL_MAX: f64 = f64::MAX;
-const INTEGER_MIN: modelica_integer = modelica_integer::MIN / 2;
-const INTEGER_MAX: modelica_integer = modelica_integer::MAX / 2;
+const INTEGER_MIN: modelica_integer = modelica_integer::MIN;
+const INTEGER_MAX: modelica_integer = modelica_integer::MAX;
 
 // ---------------------------------------------------------------------------
 // Allocation helpers.
@@ -208,22 +265,43 @@ pub(crate) fn fill_array<T: Copy>(out: &mut base_array_t, values: &[T], alloc: A
 }
 
 /// `read_array_var_real`: a whitespace-separated value list, or one default.
-fn read_array_real(out: &mut real_array, s: &str, default: f64) {
-    let values: Vec<f64> = s.split_whitespace().map(|t| read_real(t, default)).collect();
+fn read_array_real(out: &mut real_array, v: &XmlVar, key: &str, default: f64) {
+    let values = match v.typed(key, |x| match x {
+        init::Value::Real(r) => Some(*r),
+        init::Value::Integer(i) => Some(*i as f64),
+        init::Value::Boolean(b) => Some(*b as i32 as f64),
+        init::Value::String(_) => None,
+    }) {
+        Ok(values) => values,
+        Err(s) => s.split_whitespace().map(|t| read_real(t, default)).collect(),
+    };
     let values = if values.is_empty() { vec![default] } else { values };
     fill_array(out, &values, simple_alloc_1d_real_array);
 }
 
 /// `read_array_var_integer`: a whitespace-separated value list, or one default.
-fn read_array_integer(out: &mut integer_array, s: &str, default: modelica_integer) {
-    let values: Vec<modelica_integer> = s.split_whitespace().map(|t| read_long(t, default)).collect();
+fn read_array_integer(out: &mut integer_array, v: &XmlVar, key: &str, default: modelica_integer) {
+    let values = match v.typed(key, |x| match x {
+        init::Value::Integer(i) => Some(*i as modelica_integer),
+        init::Value::Boolean(b) => Some(*b as modelica_integer),
+        _ => None,
+    }) {
+        Ok(values) => values,
+        Err(s) => s.split_whitespace().map(|t| read_long(t, default)).collect(),
+    };
     let values = if values.is_empty() { vec![default] } else { values };
     fill_array(out, &values, simple_alloc_1d_integer_array);
 }
 
 /// `read_array_var_boolean`: a whitespace-separated value list, or `false`.
-fn read_array_boolean(out: &mut boolean_array, s: &str) {
-    let values: Vec<modelica_boolean> = s.split_whitespace().map(read_bool).collect();
+fn read_array_boolean(out: &mut boolean_array, v: &XmlVar) {
+    let values = match v.typed("start", |x| match x {
+        init::Value::Boolean(b) => Some(*b as modelica_boolean),
+        _ => None,
+    }) {
+        Ok(values) => values,
+        Err(s) => s.split_whitespace().map(read_bool).collect(),
+    };
     let values = if values.is_empty() { vec![0] } else { values };
     fill_array(out, &values, simple_alloc_1d_boolean_array);
 }
@@ -273,20 +351,21 @@ fn read_array_string(out: &mut string_array, s: &str, is_scalar: bool) {
 }
 
 fn read_var_info(v: &XmlVar, info: &mut VAR_INFO) {
-    info.name = strdup(v.get("name"));
-    info.inputIndex = read_long(v.get("inputIndex"), -1) as c_int;
-    info.id = read_long(v.get("valueReference"), -1) as c_int;
-    info.comment = strdup(v.get("description"));
-    info.info.filename = strdup(v.get("fileName"));
-    info.info.lineStart = read_long(v.get("startLine"), 0) as c_int;
-    info.info.colStart = read_long(v.get("startColumn"), 0) as c_int;
-    info.info.lineEnd = read_long(v.get("endLine"), 0) as c_int;
-    info.info.colEnd = read_long(v.get("endColumn"), 0) as c_int;
-    info.info.readonly = read_long(v.get("fileWritable"), 0) as c_int;
+    let x = &v.var;
+    info.name = strdup(&x.name);
+    info.inputIndex = x.input_index as c_int;
+    info.id = x.value_reference as c_int;
+    info.comment = strdup(&x.description);
+    info.info.filename = strdup(&x.file_name);
+    info.info.lineStart = x.start_line as c_int;
+    info.info.colStart = x.start_column as c_int;
+    info.info.lineEnd = x.end_line as c_int;
+    info.info.colEnd = x.end_column as c_int;
+    info.info.readonly = !x.has(init::FILE_WRITABLE) as c_int;
 }
 
 fn read_dimension(v: &XmlVar, dim: &mut DIMENSION_INFO) {
-    let n = read_long(v.get("num_dimensions"), 0).max(0) as usize;
+    let n = v.var.dimensions.len();
     dim.numberOfDimensions = n;
     if n == 0 {
         dim.dimensions = core::ptr::null_mut();
@@ -294,9 +373,11 @@ fn read_dimension(v: &XmlVar, dim: &mut DIMENSION_INFO) {
         return;
     }
     let arr: *mut DIMENSION_ATTRIBUTE = calloc(n);
-    for i in 0..n {
-        let start = read_long(v.get(&format!("dim-{}-start", i + 1)), -1);
-        let vref = read_long(v.get(&format!("dim-{}-valueReference", i + 1)), -1);
+    for (i, dimension) in v.var.dimensions.iter().enumerate() {
+        let (start, vref) = match *dimension {
+            init::Dimension::Size(n) => (n as c_int, -1),
+            init::Dimension::ValueReference(r) => (-1, r as c_int),
+        };
         let d = unsafe { &mut *arr.add(i) };
         d.start = start;
         d.valueReference = vref;
@@ -335,14 +416,14 @@ macro_rules! read_group {
             read_dimension(v, &mut slot.dimension);
             slot.filterOutput = should_filter(v);
             slot.time_unvarying = 0;
-            slot.startFromEquation = (v.get("startFromEquation") == "true") as c_int;
+            slot.startFromEquation = (&v.get("startFromEquation") == "true") as c_int;
             $attr(v, slot);
             $alias_map.insert(v.get("name").to_string(), ($start + i) as i64);
         }
     }};
 }
 
-/// The variable and parameter arrays `read_input_xml` fills, plus the name ->
+/// The variable and parameter arrays `read_input` fills, plus the name ->
 /// index maps the alias variables resolve through.
 pub struct AliasMaps {
     pub vars: HashMap<String, i64>,
@@ -560,7 +641,8 @@ pub fn do_override(xml: &mut InitXml, flags: &openmodelica_sim_meta::simflags::S
         v
     };
     for (group, i, warn_small) in order {
-        let Some(slot) = xml.groups.get_mut(group).and_then(|g| g.get_mut(i)) else {
+        let k = init::CLASS_TYPES.iter().position(|c| *c == group);
+        let Some(slot) = k.and_then(|k| xml.groups[k].get_mut(i)) else {
             continue;
         };
         let Some(v) = slot.as_mut() else { continue };
@@ -584,39 +666,71 @@ pub fn do_override(xml: &mut InitXml, flags: &openmodelica_sim_meta::simflags::S
                 "You are overriding {name} with a small value or zero.\nThis could lead to numerically dirty solutions or divisions by zero if not tearingStrictness=veryStrict.",
             );
         }
-        v.attrs.insert("start".to_string(), value);
+        v.set_start(value);
     }
     for (k, (name, _)) in map.iter().enumerate() {
         if !used[k] {
             omclog::warning!(
                 omclog::STDOUT,
                 false,
-                "simulation_input_xml.c: override variable name not found in model: {name}\n",
+                "simulation_input.c: override variable name not found in model: {name}\n",
             );
         }
     }
     omclog::info(omclog::SOLVER, false, "override done!");
 }
 
-/// `read_model_description_sizes`: the array-variable counts.
+/// `readModelSizes`: the numbers of variables, events, systems, ... of the
+/// model.
 pub fn read_sizes(xml: &InitXml, md: &mut MODEL_DATA) {
-    md.nStatesArray = read_long(xml.md("numberOfContinuousStates"), 0) as c_long;
-    let n_alg = read_long(xml.md("numberOfRealAlgebraicVariables"), 0) as c_long;
-    md.nVariablesRealArray = 2 * md.nStatesArray + n_alg;
-    md.nAliasRealArray = read_long(xml.md("numberOfRealAlgebraicAliasVariables"), 0) as c_long;
-    md.nParametersRealArray = read_long(xml.md("numberOfRealParameters"), 0) as c_long;
+    let n = |key: &str| read_long(xml.md(key), 0) as c_long;
+    md.nStatesArray = n("numberOfContinuousStates");
+    md.nVariablesRealArray = 2 * md.nStatesArray + n("numberOfRealAlgebraicVariables");
+    md.nAliasRealArray = n("numberOfRealAliases");
+    md.nParametersRealArray = n("numberOfRealParameters");
 
-    md.nParametersIntegerArray = read_long(xml.md("numberOfIntegerParameters"), 0) as c_long;
-    md.nVariablesIntegerArray = read_long(xml.md("numberOfIntegerAlgebraicVariables"), 0) as c_long;
-    md.nAliasIntegerArray = read_long(xml.md("numberOfIntegerAliasVariables"), 0) as c_long;
+    md.nParametersIntegerArray = n("numberOfIntegerParameters");
+    md.nVariablesIntegerArray = n("numberOfIntegerAlgebraicVariables");
+    md.nAliasIntegerArray = n("numberOfIntegerAliases");
 
-    md.nParametersBooleanArray = read_long(xml.md("numberOfBooleanParameters"), 0) as c_long;
-    md.nVariablesBooleanArray = read_long(xml.md("numberOfBooleanAlgebraicVariables"), 0) as c_long;
-    md.nAliasBooleanArray = read_long(xml.md("numberOfBooleanAliasVariables"), 0) as c_long;
+    md.nParametersBooleanArray = n("numberOfBooleanParameters");
+    md.nVariablesBooleanArray = n("numberOfBooleanAlgebraicVariables");
+    md.nAliasBooleanArray = n("numberOfBooleanAliases");
 
-    md.nParametersStringArray = read_long(xml.md("numberOfStringParameters"), 0) as c_long;
-    md.nVariablesStringArray = read_long(xml.md("numberOfStringAlgebraicVariables"), 0) as c_long;
-    md.nAliasStringArray = read_long(xml.md("numberOfStringAliasVariables"), 0) as c_long;
+    md.nParametersStringArray = n("numberOfStringParameters");
+    md.nVariablesStringArray = n("numberOfStringAlgebraicVariables");
+    md.nAliasStringArray = n("numberOfStringAliases");
+
+    md.nParametersReal = md.nParametersRealArray;
+    md.nParametersInteger = md.nParametersIntegerArray;
+    md.nParametersBoolean = md.nParametersBooleanArray;
+    md.nParametersString = md.nParametersStringArray;
+    md.nDiscreteRealArray = n("numberOfDiscreteReals");
+    md.nInputVars = n("numberOfInputVariables");
+    md.nOutputVars = n("numberOfOutputVariables");
+    md.nZeroCrossings = n("numberOfEventIndicators");
+    md.nSamples = n("numberOfTimeEvents");
+    md.nRelations = n("numberOfRelations");
+    md.nMathEvents = n("numberOfMathEvents");
+    md.nExtObjs = n("numberOfExternalObjects");
+    md.modelDataXml.nFunctions = n("numberOfFunctions");
+    md.modelDataXml.nEquations = n("numberOfEquations");
+    md.nMixedSystems = n("numberOfMixedSystems");
+    md.nLinearSystems = n("numberOfLinearSystems");
+    md.nNonLinearSystems = n("numberOfNonLinearSystems");
+    md.nStateSets = n("numberOfStateSets");
+    md.nJacobians = n("numberOfJacobians");
+    md.nOptimizeConstraints = n("numberOfOptimizeConstraints");
+    md.nOptimizeFinalConstraints = n("numberOfOptimizeFinalConstraints");
+    md.nDelayExpressions = n("numberOfDelayExpressions");
+    md.nBaseClocks = n("numberOfBaseClocks");
+    md.nSpatialDistributions = n("numberOfSpatialDistributions");
+    md.nSensitivityVars = n("numberOfSensitivityVariables");
+    md.nSensitivityParamVars = n("numberOfSensitivityParameters");
+    md.nSetcVars = n("numberOfSetcVariables");
+    md.ndataReconVars = n("numberOfDataReconciliationVariables");
+    md.nSetbVars = n("numberOfSetbVariables");
+    md.nRelatedBoundaryConditions = n("numberOfRelatedBoundaryConditions");
 }
 
 /// `read_experiment`: the `<DefaultExperiment>` settings, which the command line
@@ -659,29 +773,29 @@ pub fn read_variables(xml: &InitXml, md: &mut MODEL_DATA) -> AliasMaps {
     md.realSensitivityData = calloc(md.nSensitivityVars.max(0) as usize);
 
     let real_attr = |v: &XmlVar, slot: &mut STATIC_REAL_DATA| {
-        read_array_real(&mut slot.attribute.start, v.get("start"), 0.0);
-        slot.attribute.fixed = read_bool(v.get("fixed"));
-        slot.attribute.useNominal = read_bool(v.get("useNominal"));
-        read_array_real(&mut slot.attribute.positiveNominal, v.get("nominal"), 1.0);
+        read_array_real(&mut slot.attribute.start, v, "start", 0.0);
+        slot.attribute.fixed = read_bool(&v.get("fixed"));
+        slot.attribute.useNominal = read_bool(&v.get("useNominal"));
+        read_array_real(&mut slot.attribute.positiveNominal, v, "nominal", 1.0);
         unsafe { normalizeNominal(&mut slot.attribute, slot.info.name) };
-        read_array_real(&mut slot.attribute.min, v.get("min"), REAL_MIN);
-        read_array_real(&mut slot.attribute.max, v.get("max"), REAL_MAX);
-        slot.attribute.unit = mk_scon_persist(v.get("unit"));
-        slot.attribute.displayUnit = mk_scon_persist(v.get("displayUnit"));
+        read_array_real(&mut slot.attribute.min, v, "min", REAL_MIN);
+        read_array_real(&mut slot.attribute.max, v, "max", REAL_MAX);
+        slot.attribute.unit = mk_scon_persist(&v.get("unit"));
+        slot.attribute.displayUnit = mk_scon_persist(&v.get("displayUnit"));
     };
     let int_attr = |v: &XmlVar, slot: &mut STATIC_INTEGER_DATA| {
-        read_array_integer(&mut slot.attribute.start, v.get("start"), 0);
-        slot.attribute.fixed = read_bool(v.get("fixed"));
-        read_array_integer(&mut slot.attribute.min, v.get("min"), INTEGER_MIN);
-        read_array_integer(&mut slot.attribute.max, v.get("max"), INTEGER_MAX);
+        read_array_integer(&mut slot.attribute.start, v, "start", 0);
+        slot.attribute.fixed = read_bool(&v.get("fixed"));
+        read_array_integer(&mut slot.attribute.min, v, "min", INTEGER_MIN);
+        read_array_integer(&mut slot.attribute.max, v, "max", INTEGER_MAX);
     };
     let bool_attr = |v: &XmlVar, slot: &mut STATIC_BOOLEAN_DATA| {
-        read_array_boolean(&mut slot.attribute.start, v.get("start"));
-        slot.attribute.fixed = read_bool(v.get("fixed"));
+        read_array_boolean(&mut slot.attribute.start, v);
+        slot.attribute.fixed = read_bool(&v.get("fixed"));
     };
     let str_attr = |v: &XmlVar, slot: &mut STATIC_STRING_DATA| {
         let is_scalar = slot.dimension.numberOfDimensions == 0;
-        read_array_string(&mut slot.attribute.start, v.get("start"), is_scalar);
+        read_array_string(&mut slot.attribute.start, &v.get("start"), is_scalar);
     };
 
     let n_states = md.nStatesArray as usize;
@@ -817,18 +931,18 @@ fn read_alias(out: *mut DATA_ALIAS, vars: &[Option<XmlVar>], count: usize, maps:
         let slot = unsafe { &mut *out.add(i) };
         read_var_info(v, &mut slot.info);
         slot.filterOutput = should_filter(v);
-        slot.unit = mk_scon_persist(v.get("unit"));
-        slot.displayUnit = mk_scon_persist(v.get("displayUnit"));
+        slot.unit = mk_scon_persist(&v.get("unit"));
+        slot.displayUnit = mk_scon_persist(&v.get("displayUnit"));
         let alias = v.get("alias");
         slot.negate = (alias == "negatedAlias") as c_int;
         let target = v.get("aliasVariable");
         if target == "time" {
             slot.aliasType = 2;
             slot.nameID = 0;
-        } else if let Some(ix) = maps.vars.get(target) {
+        } else if let Some(ix) = maps.vars.get(&*target) {
             slot.aliasType = 0;
             slot.nameID = *ix as c_int;
-        } else if let Some(ix) = maps.params.get(target) {
+        } else if let Some(ix) = maps.params.get(&*target) {
             slot.aliasType = 1;
             slot.nameID = *ix as c_int;
         } else {
@@ -923,36 +1037,4 @@ pub fn initialize_output_filter(md: &mut MODEL_DATA, filter: &str, cheap_aliases
         md.stringAlias,
         md.stringParameterData
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn enumeration_types_come_from_type_definitions() {
-        let xml = parse_str(
-            r#"<fmiModelDescription guid="{x}">
-  <TypeDefinitions>
-    <SimpleType name="P.Mode">
-      <Enumeration>
-        <Item name="Off" value="1"/>
-        <Item name="Heat" value="2"/>
-      </Enumeration>
-    </SimpleType>
-  </TypeDefinitions>
-  <ModelVariables>
-    <ScalarVariable name="m" classIndex="0" classType="iAlg"><Integer declaredType="P.Mode" start="1"/></ScalarVariable>
-    <ScalarVariable name="i" classIndex="1" classType="iAlg"><Integer start="1"/></ScalarVariable>
-  </ModelVariables>
-</fmiModelDescription>"#,
-        )
-        .unwrap();
-        let e = xml.enumeration("iAlg", 0).unwrap();
-        assert_eq!(
-            (e.name.as_str(), e.literals.as_slice()),
-            ("P.Mode", &["Off".to_string(), "Heat".to_string()][..])
-        );
-        assert!(xml.enumeration("iAlg", 1).is_none());
-    }
 }

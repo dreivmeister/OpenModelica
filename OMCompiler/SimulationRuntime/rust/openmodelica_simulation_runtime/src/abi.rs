@@ -7,22 +7,21 @@
 //!
 //! Fields the Rust runtime never reads keep their C name and width; pointers to
 //! types we do not follow are `*mut c_void`.
+//!
+//! The C side declares each pointer, `size_t` and `long` member with `OMC_W`
+//! (util/omc_abi.h): 8 bytes, aligned to 8, on every target. `build.rs` adds
+//! that padding to the structs here; this file declares only the members.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
 pub type modelica_real = f64;
-/// `mmc_sint_t` is pointer-sized: `long` on LP64 but `long long` under `_WIN64`,
-/// where `c_long` would be half its width.
-#[cfg(target_pointer_width = "64")]
-pub type modelica_integer = i64;
-#[cfg(not(target_pointer_width = "64"))]
-pub type modelica_integer = i32;
+/// A simulation's `modelica_integer` and `_index_t` are a C `int`.
+pub type modelica_integer = c_int;
 pub type modelica_boolean = c_int;
 /// A boxed MetaModelica string (`modelica_metatype`); opaque here.
 pub type modelica_string = *mut c_void;
-/// Also `mmc_sint_t`.
 pub type _index_t = modelica_integer;
 
 /// `gc/omc_gc.h`'s `errorStage`: `threadData->currentErrorStage`.
@@ -72,6 +71,7 @@ impl FILE_INFO {
             lineEnd: 0,
             colEnd: 0,
             readonly: 0,
+            ..unsafe { core::mem::zeroed() }
         }
     }
 }
@@ -84,6 +84,7 @@ pub struct base_array_t {
     pub dim_size: *mut _index_t,
     pub data: *mut c_void,
     pub flexible: modelica_boolean,
+    pub owns_data: modelica_boolean,
 }
 pub type real_array = base_array_t;
 pub type integer_array = base_array_t;
@@ -355,6 +356,17 @@ pub struct RESIDUAL_USERDATA {
     pub solverData: *mut c_void,
 }
 
+impl RESIDUAL_USERDATA {
+    pub fn new(data: *mut DATA, threadData: *mut threadData_t) -> Self {
+        RESIDUAL_USERDATA {
+            data,
+            threadData,
+            solverData: core::ptr::null_mut(),
+            ..unsafe { core::mem::zeroed() }
+        }
+    }
+}
+
 pub type residual_func_ptr = Option<unsafe extern "C" fn(*mut RESIDUAL_USERDATA, *const f64, *mut f64, *const c_int)>;
 
 #[repr(C)]
@@ -402,6 +414,8 @@ pub struct NONLINEAR_SYSTEM_DATA {
     pub resValues: *mut modelica_real,
     pub solved: c_int,
     pub lastTimeSolved: modelica_real,
+    pub latestTimeSolved: modelica_real,
+    pub latestSolution: *mut modelica_real,
     pub logActive: modelica_boolean,
     pub numberOfCall: c_ulong,
     pub numberOfFEval: c_ulong,
@@ -418,6 +432,43 @@ pub struct NONLINEAR_SYSTEM_DATA {
     pub updateSize: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
 }
 
+/// The functions of a nonlinear system in the generated code; the runtime takes
+/// the other fields from the init file.
+#[repr(C)]
+pub struct NONLINEAR_SYSTEM_FUNCTIONS {
+    pub residualFunc: residual_func_ptr,
+    pub residualFuncConstraints:
+        Option<unsafe extern "C" fn(*mut RESIDUAL_USERDATA, *const f64, *mut f64, *const c_int) -> c_int>,
+    pub analyticalJacobianColumn: jacobianColumn_func_ptr,
+    pub initialAnalyticalJacobian: initialAnalyticalJacobian_func_ptr,
+    pub initializeStaticNLSData: Option<
+        unsafe extern "C" fn(
+            *mut DATA,
+            *mut threadData_t,
+            *mut NONLINEAR_SYSTEM_DATA,
+            modelica_boolean,
+            modelica_boolean,
+        ),
+    >,
+    pub freeStaticNLSData: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, *mut NONLINEAR_SYSTEM_DATA)>,
+    pub strictTearingFunctionCall: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
+    pub getIterationVars: Option<unsafe extern "C" fn(*mut DATA, *mut f64)>,
+    pub checkConstraints: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
+    pub updateSize: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
+}
+
+/// The functions of a linear system in the generated code.
+#[repr(C)]
+pub struct LINEAR_SYSTEM_FUNCTIONS {
+    pub setA: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, *mut LINEAR_SYSTEM_DATA)>,
+    pub setb: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, *mut LINEAR_SYSTEM_DATA)>,
+    pub analyticalJacobianColumn: jacobianColumn_func_ptr,
+    pub initialAnalyticalJacobian: initialAnalyticalJacobian_func_ptr,
+    pub residualFunc: residual_func_ptr,
+    pub strictTearingFunctionCall: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
+    pub checkConstraints: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
+}
+
 #[repr(C)]
 pub struct LINEAR_SYSTEM_DATA {
     pub setA: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, *mut LINEAR_SYSTEM_DATA)>,
@@ -427,8 +478,6 @@ pub struct LINEAR_SYSTEM_DATA {
     pub analyticalJacobianColumn: jacobianColumn_func_ptr,
     pub initialAnalyticalJacobian: initialAnalyticalJacobian_func_ptr,
     pub residualFunc: residual_func_ptr,
-    pub initializeStaticLSData:
-        Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, *mut LINEAR_SYSTEM_DATA, modelica_boolean)>,
     pub strictTearingFunctionCall: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
     pub checkConstraints: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>,
     pub min: *mut modelica_real,
@@ -565,7 +614,6 @@ pub struct MODEL_DATA {
     pub resultFileName: *mut c_char,
     pub modelDir: *const c_char,
     pub modelGUID: *const c_char,
-    pub initXMLData: *const c_char,
     pub resourcesDir: *mut c_char,
     pub runTestsuite: modelica_boolean,
 
@@ -641,6 +689,7 @@ pub struct MODEL_DATA {
     pub nEnumerationTypes: usize,
     pub enumerationTypes: *mut ENUMERATION_TYPE,
     pub discreteChangeRanges: *const c_long,
+    pub staticData: *mut c_void,
 }
 
 #[repr(C)]
@@ -690,6 +739,7 @@ pub struct SPATIAL_DISTRIBUTION_DATA {
     pub lastStoredEventValue: c_int,
     pub nWarningsRemovedEvents: c_ulong,
     pub nWarningsOutputEvents: c_ulong,
+    pub needsHistory: modelica_boolean,
 }
 
 #[repr(C)]
@@ -758,6 +808,9 @@ pub struct SIMULATION_INFO {
     pub relations: *mut modelica_boolean,
     pub relationsPre: *mut modelica_boolean,
     pub storedRelations: *mut modelica_boolean,
+    pub relationsSettled: *mut modelica_boolean,
+    pub relationsOutside: *mut modelica_boolean,
+    pub markRelationsOutside: modelica_boolean,
     pub mathEventsValuePre: *mut modelica_real,
     pub zeroCrossingIndex: *mut c_long,
     pub states_left: *mut modelica_real,
@@ -875,24 +928,21 @@ pub struct DATA {
     pub real_time_sync: real_time_sync_t,
 }
 
-/// `MAX_LOCAL_ROOTS` (gc/omc_gc.h).
-pub const MAX_LOCAL_ROOTS: usize = 20;
-/// `LOCAL_ROOT_SIMULATION_DATA` == `LOCAL_ROOT_ERROR_MO`.
-pub const LOCAL_ROOT_SIMULATION_DATA: usize = 9;
-
-/// Only the head of `threadData_s` is mirrored: everything past `parent` depends
-/// on build options (pthreads) the runtime never reads. `threadData_t` is only
-/// ever handled as a pointer that came from the generated `main`.
+/// `threadData_s` (gc/omc_gc.h). `threadData_t` is only ever handled as a pointer
+/// that came from the generated `main`.
 #[repr(C)]
 pub struct threadData_t {
     pub mmc_jumper: *mut c_void,
     pub mmc_stack_overflow_jumper: *mut c_void,
-    pub mmc_thread_work_exit: *mut c_void,
-    pub localRoots: [*mut c_void; MAX_LOCAL_ROOTS],
+    pub simulationData: *mut c_void,
+    pub fmiComponent: *mut c_void,
+    pub uriLookup: *mut c_void,
     pub globalJumpBuffer: *mut c_void,
     pub simulationJumpBuffer: *mut c_void,
     pub currentErrorStage: c_int,
-    pub parent: *mut threadData_t,
+    pub stackBottom: *mut c_void,
+    pub errorState: c_int,
+    pub externalJumpBuffer: *mut c_void,
 }
 
 pub type sim_fn = Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t) -> c_int>;
@@ -903,8 +953,8 @@ pub struct OpenModelicaGeneratedFunctionCallbacks {
     pub updateContinuousSystem: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t)>,
     pub callExternalObjectDestructors: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t)>,
 
-    pub initialNonLinearSystem: Option<unsafe extern "C" fn(c_int, *mut NONLINEAR_SYSTEM_DATA)>,
-    pub initialLinearSystem: Option<unsafe extern "C" fn(c_int, *mut LINEAR_SYSTEM_DATA)>,
+    pub nonlinearSystemFunctions: *const NONLINEAR_SYSTEM_FUNCTIONS,
+    pub linearSystemFunctions: *const LINEAR_SYSTEM_FUNCTIONS,
     pub initialMixedSystem: Option<unsafe extern "C" fn(c_int, *mut MIXED_SYSTEM_DATA)>,
     pub initializeStateSets: Option<unsafe extern "C" fn(c_int, *mut STATE_SET_DATA, *mut DATA)>,
     pub initializeDAEmodeData: Option<unsafe extern "C" fn(*mut DATA, *mut DAEMODE_DATA) -> c_int>,
@@ -938,8 +988,6 @@ pub struct OpenModelicaGeneratedFunctionCallbacks {
     pub function_ZeroCrossingsEquations: sim_fn,
     pub function_ZeroCrossings: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, *mut f64) -> c_int>,
     pub function_updateRelations: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t, c_int) -> c_int>,
-    pub zeroCrossingDescription: Option<unsafe extern "C" fn(c_int, *mut *mut c_int) -> *const c_char>,
-    pub relationDescription: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
     pub function_initSample: Option<unsafe extern "C" fn(*mut DATA, *mut threadData_t)>,
 
     pub INDEX_JAC_A: c_int,
@@ -998,9 +1046,6 @@ pub struct OpenModelicaGeneratedFunctionCallbacks {
     pub inputNames: Option<unsafe extern "C" fn(*mut DATA, *mut *mut c_char) -> c_int>,
     pub dataReconciliationInputNames: Option<unsafe extern "C" fn(*mut DATA, *mut *mut c_char) -> c_int>,
     pub dataReconciliationUnmeasuredVariables: Option<unsafe extern "C" fn(*mut DATA, *mut *mut c_char) -> c_int>,
-
-    pub read_simulation_info: Option<unsafe extern "C" fn(*mut SIMULATION_INFO)>,
-    pub read_input_fmu: Option<unsafe extern "C" fn(*mut MODEL_DATA)>,
 
     pub initialPartialFMIDER: initialAnalyticalJacobian_func_ptr,
     pub functionJacFMIDER_column: jacobianColumn_func_ptr,
@@ -1086,12 +1131,13 @@ pub struct omc_alloc_interface_t {
 
 unsafe extern "C" {
     pub static omc_alloc_interface: omc_alloc_interface_t;
+    pub static omc_alloc_interface_rc: omc_alloc_interface_t;
 }
 
 /// `enum _FLAG` (util/simulation_options.h), indexing `omc_flag`/`omc_flagValue`.
 /// Only the entries the generated code or this runtime reads are named;
 /// `tests/abi_layout.rs` checks every one against the header.
-pub const FLAG_MAX: usize = 158;
+pub const FLAG_MAX: usize = 159;
 pub const FLAG_NO_SCALING: usize = 101;
 pub const FLAG_EMIT_PROTECTED: usize = 15;
 pub const FLAG_F: usize = 17;
@@ -1107,6 +1153,7 @@ pub const FLAG_OUTPUT_FORMAT: usize = 107;
 pub const FLAG_OUTPUT_PATH: usize = 108;
 pub const FLAG_OVERRIDE: usize = 109;
 pub const FLAG_OVERRIDE_FILE: usize = 110;
+pub const FLAG_PARMODNUMTHREADS: usize = 151;
 pub const FLAG_R: usize = 112;
 pub const FLAG_S: usize = 133;
 pub const FLAG_VARIABLE_FILTER: usize = 149;

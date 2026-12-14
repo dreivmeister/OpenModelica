@@ -14,6 +14,8 @@ pub(crate) struct SizeParams {
     pub(crate) keys: Vec<String>,
     int_params: HashMap<String, metamodelica::Ref<SimCodeVar::SimVar>>,
     visiting: HashSet<String>,
+    /// A size that cannot be resolved records no error.
+    quiet: bool,
 }
 
 impl SizeParams {
@@ -25,8 +27,19 @@ impl SizeParams {
         Ok(s)
     }
 
-    pub(crate) fn index_of(&self, key: &str) -> Option<u32> {
-        self.by_key.get(key).copied()
+    /// The same, recording no error for a size it cannot resolve.
+    pub(crate) fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// The values of [`SizeParams::params`] from their start values.
+    pub(crate) fn start_values(&self) -> Vec<i64> {
+        let mut values = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            values.push(p.start.eval(&values));
+        }
+        values
     }
 
     fn param(&mut self, key: &str) -> Result<Sz> {
@@ -34,9 +47,11 @@ impl SizeParams {
             return Ok(Sz::param(i));
         }
         let Some(sv) = self.int_params.get(key).cloned() else {
-            record_error(format!(
-                "CodegenWasmJit: the array size `{key}` is not an Integer parameter"
-            ));
+            if !self.quiet {
+                record_error(format!(
+                    "CodegenWasmJit: the array size `{key}` is not an Integer parameter"
+                ));
+            }
             return Err("CodegenWasmJit: unsupported resizable array size");
         };
         if !self.visiting.insert(key.to_string()) {
@@ -44,6 +59,7 @@ impl SizeParams {
         }
         let start = match &sv.initialValue {
             Some(e) => self.sz_of_exp(e)?,
+            None if self.quiet => return Err("CodegenWasmJit: an array size parameter has no start value"),
             None => Sz::lit(0),
         };
         self.visiting.remove(key);
@@ -78,7 +94,7 @@ impl SizeParams {
                     O::SUB { .. } => a - b,
                     O::MUL { .. } => a * b,
                     O::DIV { .. } => a.div(b),
-                    _ => return unsupported(e),
+                    _ => return self.unsupported(e),
                 }
             }
             E::CALL { path, expLst, .. } => {
@@ -94,10 +110,10 @@ impl SizeParams {
                     ("min", [a, b]) => a.clone().min(b.clone()),
                     ("div", [a, b]) => a.clone().div(b.clone()),
                     ("integer", [a]) => a.clone(),
-                    _ => return unsupported(e),
+                    _ => return self.unsupported(e),
                 }
             }
-            _ => return unsupported(e),
+            _ => return self.unsupported(e),
         })
     }
 
@@ -129,15 +145,17 @@ impl SizeParams {
             }
         }
     }
-}
 
-fn unsupported(e: &DAE::Exp) -> Result<Sz> {
-    let s = openmodelica_frontend_dump::ExpressionBasics::printExpStr(metamodelica::Ref::new(e.clone()))
-        .unwrap_or_default();
-    record_error(format!(
-        "CodegenWasmJit: the array size `{s}` is not supported for resizable arrays"
-    ));
-    Err("CodegenWasmJit: unsupported resizable array size")
+    fn unsupported(&self, e: &DAE::Exp) -> Result<Sz> {
+        if !self.quiet {
+            let s = openmodelica_frontend_dump::ExpressionBasics::printExpStr(metamodelica::Ref::new(e.clone()))
+                .unwrap_or_default();
+            record_error(format!(
+                "CodegenWasmJit: the array size `{s}` is not supported for resizable arrays"
+            ));
+        }
+        Err("CodegenWasmJit: unsupported resizable array size")
+    }
 }
 
 /// Whether any variable's size is not a constant: the model was translated with
@@ -216,6 +234,8 @@ pub(crate) struct DynVars {
     pub(crate) aliases: Vec<DynVar>,
     pub(crate) int_aliases: Vec<DynVar>,
     pub(crate) bool_aliases: Vec<DynVar>,
+    /// `inputVars`, which the lists above hold too.
+    pub(crate) inputs: Vec<DynVar>,
 }
 
 pub(crate) fn total(l: &[DynVar]) -> Sz {
@@ -263,76 +283,4 @@ pub(crate) fn resizable_counts(
         n_attr_log: l(c.n_attr_log),
         n_removed_init: l(c.n_removed_init),
     }
-}
-
-/// A count the codegen cannot know: large enough that a loop or allocation
-/// sized by it fails loudly.
-pub(crate) const UNKNOWN_COUNT: u32 = 0x4000_0000;
-
-/// The layout the codegen addresses through: offsets tagged where they depend on
-/// a size ([`crate::CodegenWasmJitFunctions::sizes::sim_offset`]), counts that do
-/// set to [`UNKNOWN_COUNT`].
-pub(crate) fn tagged_layout(l: &openmodelica_sim_meta::Layout<Sz>) -> Result<SimLayout> {
-    use crate::CodegenWasmJitFunctions::sizes::sim_offset;
-    l.try_map(
-        |v| Ok(v.as_const().map_or(UNKNOWN_COUNT, |c| c as u32).into()),
-        sim_offset,
-    )
-}
-
-/// The layout the meta records (`sizes::meta_off`).
-pub(crate) fn meta_layout(l: &SimLayout) -> Result<openmodelica_sim_meta::Layout> {
-    use crate::CodegenWasmJitFunctions::sizes::meta_off;
-    l.try_map(
-        |v| u32::try_from(*v).map_err(|_| "CodegenWasmJit: layout count out of range"),
-        |v| meta_off(*v),
-    )
-}
-
-/// Where the reals sit in the real region: the `n_fixed` constant-size ones of the
-/// states, derivatives and algebraics (`all_reals` order), each list followed by
-/// its runtime-sized arrays, as `build_var_map` lays them out.
-pub(crate) struct RealPositions {
-    n_fixed: [usize; 3],
-    n_states: Sz,
-    /// Each runtime-sized real array and the index of its first element.
-    pub(crate) dyn_reals: Vec<(DynVar, Sz)>,
-}
-
-impl RealPositions {
-    pub(crate) fn new(n_fixed: [usize; 3], d: &DynVars) -> RealPositions {
-        let n_states = Sz::lit(n_fixed[0] as i64) + total(&d.states);
-        let mut dyn_reals = Vec::new();
-        let mut idx = Sz::lit(0);
-        for (n, dyns) in n_fixed.iter().zip([d.states.clone(), d.ders.clone(), d.real_algs()]) {
-            idx = idx + Sz::lit(*n as i64);
-            for dv in dyns {
-                let len = dv.len();
-                dyn_reals.push((dv, idx.clone()));
-                idx = idx + len;
-            }
-        }
-        RealPositions {
-            n_fixed,
-            n_states,
-            dyn_reals,
-        }
-    }
-
-    /// The index of the `i`-th constant-size real (`all_reals` order).
-    pub(crate) fn fixed(&self, i: usize) -> Sz {
-        let [s, d, _] = self.n_fixed;
-        if i < s {
-            Sz::lit(i as i64)
-        } else if i < s + d {
-            self.n_states.clone() + Sz::lit((i - s) as i64)
-        } else {
-            self.n_states.clone() * 2 + Sz::lit((i - s - d) as i64)
-        }
-    }
-}
-
-/// `SimData` offset of real-region-parallel slot `idx` of the region at `base`.
-pub(crate) fn at_real(base: &Sz, idx: &Sz) -> Result<SimOff> {
-    crate::CodegenWasmJitFunctions::sizes::sim_offset(&(base.clone() + idx.clone() * 8))
 }

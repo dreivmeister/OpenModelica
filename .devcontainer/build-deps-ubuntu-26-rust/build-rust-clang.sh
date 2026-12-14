@@ -19,7 +19,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 JOBS="${JOBS:-$(nproc)}"
-WASM_OUT="${RUST_OMC_WASM_RUNTIME_OUT:-${REPO_ROOT}/runtime.wasm}"
 
 if [ "${1:-}" = "--clean" ]; then
   # This is what standardSetup() runs on the CI agent before configuring.
@@ -40,7 +39,6 @@ export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
 echo "==> configure (build_cmake)"
 cmake -S . -B build_cmake \
   -DCMAKE_BUILD_TYPE=Release \
-  -DOM_OMC_ENABLE_RUST=ON \
   -DRUST_OMC_CI=ON \
   -DOM_ENABLE_GUI_CLIENTS=OFF \
   -DRUST_OMC_SCRIPTING_API=ON \
@@ -51,8 +49,7 @@ cmake -S . -B build_cmake \
   -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_INSTALL_PREFIX=build \
   -DRUST_OMC_TIMINGS=ON \
-  -DRUST_OMC_THREADS=4 \
-  -DRUST_OMC_WASM_RUNTIME_OUT="${WASM_OUT}"
+  -DRUST_OMC_THREADS=4
 
 # `install` builds the whole tree (incl. rust_omc + the cdylib) and installs in
 # one pass. Don't also pass rust_omc as a goal: recursive sub-makes would re-run
@@ -62,10 +59,10 @@ cmake --build build_cmake --parallel "${JOBS}" --target install
 
 build/bin/omc --version
 
-echo "==> rust_wasm_runtime"
-cmake --build build_cmake --parallel "${JOBS}" --target rust_wasm_runtime
+echo "==> rust_wasm_artifacts"
+cmake --build build_cmake --parallel "${JOBS}" --target rust_wasm_artifacts
 
 echo "==> testsuite-depends"
 cmake --build build_cmake --parallel "${JOBS}" --target testsuite-depends
 
-echo "==> done; wasm runtime at ${WASM_OUT}"
+echo "==> done"

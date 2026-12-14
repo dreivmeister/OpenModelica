@@ -48,6 +48,7 @@ import DAE;
 protected
 import AdjacencyMatrix;
 import Array;
+import AvlTreePathFunction;
 import BackendDAEEXT;
 import BackendDAEOptimize;
 import BackendDAEUtil;
@@ -66,7 +67,6 @@ import ExpressionBasics;
 import ExpressionSimplify;
 import ExpressionSolve;
 import Flags;
-import GCExt;
 import Global;
 import List;
 import Matching;
@@ -87,8 +87,8 @@ import SimCodeCodegenUtil;
 
 protected constant String BORDER    = "****************************************";
 protected constant String UNDERLINE = "========================================";
-protected constant list<String> withLSS = {"C", "wasm-jit", "wasm"} "targets that provide a linear sparse solver";
-protected constant list<String> withNSS = {"C", "wasm-jit", "wasm"} "targets that provide a nonlinear sparse solver";
+protected constant list<String> withLSS = {"C", "wasm-jit"} "targets that provide a linear sparse solver";
+protected constant list<String> withNSS = {"C", "wasm-jit"} "targets that provide a nonlinear sparse solver";
 
 uniontype TearingMethod
   record MINIMAL_TEARING "Only tear discrete variables from loops"
@@ -2271,9 +2271,8 @@ algorithm
   forceDegree1 := BackendDAEUtil.isInitializationDAE(ishared);
 
   // check if dynamic tearing is enabled for linear/nonlinear system.
-  // Only the targets whose runtime can switch tearing sets ("wasm" is the same
-  // code generator as "wasm-jit", emitting a standalone module).
-  dtTarget := listMember(Config.simCodeTarget(), {"C", "wasm-jit", "wasm"});
+  // Only the targets whose runtime can switch tearing sets.
+  dtTarget := listMember(Config.simCodeTarget(), {"C", "wasm-jit"});
   dynamicTearing := match (Config.dynamicTearing(),linear,noDynamicStateSelection,DAEtypeStr,Flags.getConfigBool(Flags.DYNAMIC_TEARING_FOR_INITIALIZATION),dtTarget)
     case ("true",_,true,"simulation",_,true) then true;
     case ("true",_,true,"initialization",true,true) then true;
@@ -4683,7 +4682,6 @@ algorithm
       end if;
     end for;
   end for;
-  GCExt.free(eqn_size_arr);
 end getVarsOfEqnsWithMostVars;
 
 
@@ -5022,26 +5020,6 @@ algorithm
          else false;
          end match;
 end isTornsystem;
-
-protected function recursiveTearingHelper
-"
- collect expression
-"
-  input DAE.Exp rhs1;
-  input array<DAE.Exp> tear_exp;
-  input Integer m;
-  output DAE.Exp sumRhs = Expression.makeConstZeroE(rhs1);
-protected
-  Integer k;
-  DAE.Exp e, rhs = rhs1;
-algorithm
-  for k in 1:m loop
-    (e, rhs) := ExpressionSolve.collectX(rhs, arrayGet(tear_exp, k));
-    sumRhs := Expression.expAdd(e, sumRhs);
-  end for;
-  sumRhs := Expression.expAdd(rhs, sumRhs);
-  (sumRhs,_) := ExpressionSimplify.simplify(sumRhs);
-end recursiveTearingHelper;
 
 protected function recursiveTearingReplace
   input DAE.Exp inExp;
@@ -5714,5 +5692,5 @@ algorithm
 end simpleMatching;
 
 
-annotation(__OpenModelica_Interface="backend");
+annotation(__OpenModelica_Interface="backend_opt");
 end Tearing;

@@ -403,6 +403,27 @@ pub const MODEL_FN_ZC: &str = "functionZeroCrossings";
 /// later time at which a relation `time >= e` / `time < e` switches.
 pub const MODEL_FN_NEXT_TIME_EVENT: &str = "functionNextTimeEvent";
 
+/// The `fn(SimData*)` entry points the drivers call at every step, which an
+/// engine can dispatch without comparing names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepFn {
+    Ode,
+    Algebraics,
+    ZcEquations,
+    CheckAsserts,
+}
+
+impl StepFn {
+    pub fn name(self) -> &'static str {
+        match self {
+            StepFn::Ode => "functionODE",
+            StepFn::Algebraics => "functionAlgebraics",
+            StepFn::ZcEquations => "functionZeroCrossingsEquations",
+            StepFn::CheckAsserts => "functionCheckAsserts",
+        }
+    }
+}
+
 /// C's `EVAL_*` (`dae_mode.c`): which stage of the step an equation belongs to.
 /// `evaluateDAEResiduals` runs exactly those whose `evalStages` intersect it.
 pub mod eval_stage {
@@ -413,14 +434,24 @@ pub mod eval_stage {
     pub const DISCRETE: u32 = 8;
 }
 
+pub use crate::spatial::History as SpatialHistory;
+
 /// The per-run capabilities a backend must expose: read/write the instance's
 /// linear memory and call its exported functions. Object-safe so the drivers can
 /// take `&mut dyn SimEngine` (and the DASSL residual callback a `*mut dyn`).
 pub trait SimEngine {
+    fn spatial_history(&mut self, _action: SpatialHistory) -> bool {
+        false
+    }
     /// Read `buf.len()` bytes of linear memory starting at byte address `addr`.
     fn read_bytes(&self, addr: u32, buf: &mut [u8]) -> Result<()>;
     /// Write `buf` to linear memory starting at byte address `addr`.
     fn write_bytes(&mut self, addr: u32, buf: &[u8]) -> Result<()>;
+    /// The memory the driver may reach without a call, while the engine's
+    /// layout stands.
+    fn direct_map(&self) -> Option<&DirectMap> {
+        None
+    }
     /// Copy `len` bytes of linear memory from address `from` to `to`.
     fn copy_bytes(&mut self, from: u32, to: u32, len: usize) -> Result<()> {
         let mut buf = vec![0u8; len];
@@ -442,6 +473,9 @@ pub trait SimEngine {
     /// [`SimEngine::call1_raw`] under the clock C's generated entry point ticks
     /// around its own body ([`model_fn_clock`]); every driver goes through here.
     fn call1(&mut self, name: &str, arg: u32) -> Result<()> {
+        if matches!(name, "functionODE" | "functionZeroCrossingsEquations") {
+            self.spatial_history(SpatialHistory::Clear);
+        }
         let parmod = name == "functionODE" && crate::parmod::active();
         let Some(ix) = model_fn_clock(name) else {
             return if parmod {
@@ -491,6 +525,28 @@ pub trait SimEngine {
     fn parmod_parallel(&mut self, _plan: &crate::parmod::Plan, _sim_data: u32, _settled: bool) -> Result<()> {
         Err("parmodauto: this engine has no worker threads")
     }
+    /// [`SimEngine::call1`] of a [`StepFn`].
+    fn call_step(&mut self, f: StepFn, sim_data: u32) -> Result<()> {
+        match f {
+            StepFn::CheckAsserts => self.call1_if_present(f.name(), sim_data),
+            _ => self.call1(f.name(), sim_data),
+        }
+    }
+    /// [`MODEL_FN_ZC`] into the crossing values at `gout`.
+    fn call_zc(&mut self, sim_data: u32, gout: u32) -> Result<()> {
+        self.call2(MODEL_FN_ZC, sim_data, gout)
+    }
+    /// `functionODE`, then `functionAlgebraics`: C's `updateContinuousSystem`.
+    fn call_continuous(&mut self, sim_data: u32) -> Result<()> {
+        self.call_step(StepFn::Ode, sim_data)?;
+        self.call_step(StepFn::Algebraics, sim_data)
+    }
+    /// `functionZeroCrossingsEquations`, then [`SimEngine::call_zc`]: the root
+    /// function.
+    fn call_roots(&mut self, sim_data: u32, gout: u32) -> Result<()> {
+        self.call_step(StepFn::ZcEquations, sim_data)?;
+        self.call_zc(sim_data, gout)
+    }
     fn call1_if_present(&mut self, name: &str, arg: u32) -> Result<()> {
         let Some(ix) = model_fn_clock(name) else {
             return self.call1_if_present_raw(name, arg);
@@ -501,6 +557,9 @@ pub trait SimEngine {
         out
     }
     fn call2(&mut self, name: &str, a: u32, b: u32) -> Result<()> {
+        if name == MODEL_FN_DAE {
+            self.spatial_history(SpatialHistory::Clear);
+        }
         // `functionZeroCrossings` takes `gout`, so it lands here rather than in
         // [`SimEngine::call1`]; C clocks it just the same.
         let ix = model_fn_clock(name).or((name == MODEL_FN_DAE).then_some(rtclock::DAE));
@@ -574,6 +633,11 @@ pub trait SimEngine {
     /// model keeps `pre()` of its String variables copies them here. Default:
     /// nothing.
     fn store_pre_strings(&mut self) {}
+    /// C's `storePreValues` in one, Strings included; `false` leaves it to the
+    /// layout's regions.
+    fn seed_pre_values(&mut self) -> bool {
+        false
+    }
     /// Take the `reinit`s the model executed since the last call, as `(state
     /// SimData offset, value)`, for the event's `LOG_EVENTS` block. Default: none.
     fn take_pending_reinits(&mut self) -> Vec<(u32, f64)> {
@@ -730,6 +794,18 @@ fn set_error_stage(e: &mut dyn SimEngine, addr: u32, stage: i32) -> StageSave {
     if addr == 0 {
         return StageSave::default();
     }
+    if let Some(p) = direct(e, addr, 8) {
+        let p = p.cast::<i32>();
+        return unsafe {
+            let save = StageSave {
+                stage: p.read_unaligned(),
+                hit: p.add(1).read_unaligned(),
+            };
+            p.write_unaligned(stage);
+            p.add(1).write_unaligned(0);
+            save
+        };
+    }
     let save = StageSave {
         stage: read_i32(e, addr).unwrap_or(ERROR_SIMULATION),
         hit: read_i32(e, addr + 4).unwrap_or(0),
@@ -774,6 +850,15 @@ fn took_error_stage(e: &mut dyn SimEngine, addr: u32, save: StageSave) -> bool {
     if addr == 0 {
         return false;
     }
+    if let Some(p) = direct(e, addr, 8) {
+        let p = p.cast::<i32>();
+        return unsafe {
+            let hit = p.add(1).read_unaligned() != 0;
+            p.write_unaligned(save.stage);
+            p.add(1).write_unaligned(save.hit);
+            hit
+        };
+    }
     let hit = read_i32(e, addr + 4).unwrap_or(0) != 0;
     let _ = write_i32(e, addr, save.stage);
     let _ = write_i32(e, addr + 4, save.hit);
@@ -799,6 +884,7 @@ struct StepRetry {
     stored: bool,
     /// C's `retry`: the failed attempts of the current step.
     attempts: u32,
+    ordinary_attempts: u32,
     /// C's `retryStepSize`: the step size limit after a failed step, doubled by
     /// every accepted step until it is back at the output interval.
     limit: Option<f64>,
@@ -828,6 +914,7 @@ impl StepRetry {
     fn open(&mut self, e: &mut dyn SimEngine, rows: &mut Vec<f64>) {
         commit_rows(rows);
         let addr = e.error_stage_addr();
+        e.spatial_history(SpatialHistory::Clear);
         self.rows_mark = rows.len();
         self.in_step = true;
         self.threw = false;
@@ -859,21 +946,42 @@ impl StepRetry {
     /// that way); the two belong together.
     fn store(&mut self, e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
         seed_pre_from_live(e, sim_data, layout)?;
+        e.spatial_history(SpatialHistory::Save);
         let regions = [
-            (layout.real_off, layout.real_bytes()),
-            (layout.int_off, layout.n_int_alg() as usize * 4),
-            (layout.bool_off, layout.n_bool_alg() as usize * 4),
+            (sim_data + layout.real_off, layout.real_bytes()),
+            (sim_data + layout.int_off, layout.n_int_alg() as usize * 4),
+            (sim_data + layout.bool_off, layout.n_bool_alg() as usize * 4),
         ];
-        for ((off, bytes), buf) in regions
-            .into_iter()
-            .zip([&mut self.real, &mut self.int, &mut self.bools])
-        {
-            buf.resize(bytes, 0);
-            e.read_bytes(sim_data + off, buf)?;
+        let bufs = [&mut self.real, &mut self.int, &mut self.bools];
+        for (buf, (_, bytes)) in bufs.into_iter().zip(regions) {
+            if buf.len() != bytes {
+                buf.resize(bytes, 0);
+            }
         }
-        self.time = read_f64(e, sim_data + TIME_OFF)?;
+        let [r, i, b] = regions;
+        match directs(e, [r, i, b, (sim_data + TIME_OFF, 8)]) {
+            Some([pr, pi, pb, pt]) => unsafe {
+                for (src, buf) in [pr, pi, pb]
+                    .into_iter()
+                    .zip([&mut self.real, &mut self.int, &mut self.bools])
+                {
+                    core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len());
+                }
+                self.time = pt.cast::<f64>().read_unaligned();
+            },
+            None => {
+                for ((addr, _), buf) in regions
+                    .into_iter()
+                    .zip([&mut self.real, &mut self.int, &mut self.bools])
+                {
+                    mem_read(e, addr, buf)?;
+                }
+                self.time = read_f64(e, sim_data + TIME_OFF)?;
+            }
+        }
         self.stored = true;
         self.attempts = 0;
+        self.ordinary_attempts = 0;
         // Let the step size grow back to the output interval.
         if let Some(limit) = self.limit {
             self.limit = (2.0 * limit < self.interval).then_some(2.0 * limit);
@@ -906,9 +1014,10 @@ impl StepRetry {
     /// C's `retrySimulationStep`: restore the last accepted point, settle the
     /// discrete system over it and save the zero crossings as after an event.
     /// `None` ⇒ the throw ends the run.
-    fn undo(&mut self, e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<Option<f64>> {
+    fn undo(&mut self, e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout, settle: bool) -> Result<Option<f64>> {
         // Only a model error the region absorbed reaches C's catch; a rethrown
-        // `assert()` is `MMC_THROW_INTERNAL`, which jumps past it.
+        // `assert()` longjmps past it.
+        let history = e.spatial_history(SpatialHistory::Needed);
         let caught = self.end(e) || self.threw || RUNTIME_ERROR.load(Ordering::Relaxed);
         if !caught || THROW_PAST_STEP.load(Ordering::Relaxed) || !self.stored {
             return Ok(None);
@@ -920,7 +1029,12 @@ impl StepRetry {
                 let (max_retries, min_step) =
                     crate::simflags::with_flags(|f| (f.max_step_retries, f.min_retry_step_size));
                 let max_retries = max_retries.unwrap_or(if layout.n_states < 1 { MAX_STEP_RETRIES } else { 1 });
-                self.attempts >= max_retries || (self.attempts > 0 && h < min_step.unwrap_or(MINIMAL_STEP_SIZE))
+                if history {
+                    h < min_step.unwrap_or(MINIMAL_STEP_SIZE) || self.time + h <= self.time
+                } else {
+                    self.ordinary_attempts >= max_retries
+                        || (self.ordinary_attempts > 0 && h < min_step.unwrap_or(MINIMAL_STEP_SIZE))
+                }
             }
             None => self.attempts >= 1,
         };
@@ -930,15 +1044,23 @@ impl StepRetry {
             omclog::info!(
                 omclog::STDOUT,
                 false,
-                "model terminate | Simulation terminated by an assert at time: {}",
+                "model terminate | {} at time: {}",
+                if history {
+                    "spatialDistribution transport history exhausted; cannot retry a smaller step"
+                } else {
+                    "Simulation terminated by an assert"
+                },
                 format_g(t, 6),
             );
             return Ok(None);
         }
-        let first = self.attempts == 0;
+        let first = self.ordinary_attempts == 0;
         self.attempts += 1;
+        if !history {
+            self.ordinary_attempts += 1;
+        }
         self.limit = halved.or(self.limit);
-        self.skip |= halved.is_some() && !self.short;
+        self.skip |= halved.is_some() && !self.short && !history;
         // The throw is being retried, so nothing downstream may report it.
         clear_runtime_error();
         let _ = e.take_pending_assert();
@@ -949,13 +1071,20 @@ impl StepRetry {
             (layout.bool_off, &self.bools),
         ] {
             if !buf.is_empty() {
-                e.write_bytes(sim_data + off, buf)?;
+                mem_write(e, sim_data + off, buf)?;
             }
         }
+        e.spatial_history(SpatialHistory::Restore);
+        note_discrete_change();
+        if history {
+            seed_pre_from_live(e, sim_data, layout)?;
+        }
         save_old_real(e, sim_data, layout)?; // C's `overwriteOldSimulationData`
+        // The marks may come from the rejected point.
+        discard_relations_outside(e, sim_data, layout)?;
         update_discrete_system(e, sim_data, layout)?;
-        save_zero_crossings_after_event(e, sim_data, layout)?;
-        if first {
+        save_zero_crossings_after_event(e, sim_data, layout, settle)?;
+        if first && !history {
             omclog::warning(
                 omclog::STDOUT,
                 false,
@@ -1027,7 +1156,7 @@ fn read_rt_string(e: &dyn SimEngine, handle: i32) -> Result<String> {
     let base = handle as u32;
     let len = read_i32(e, base + 4)?.max(0) as usize;
     let mut buf = vec![0u8; len];
-    e.read_bytes(base + 8, &mut buf)?;
+    mem_read(e, base + 8, &mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -1715,46 +1844,170 @@ pub const ASSERT_WARNING: i32 = 0;
 pub const ASSERT_SUPPRESSED: i32 = 1;
 
 /// Read one little-endian i32 from linear memory at byte address `addr`.
+/// Flat memory an engine lets the driver reach without a call: per 4-byte slot
+/// the run it is in, per run the host address of flat address 0, or 0 for a run
+/// the engine converts ([`SimEngine::direct_map`]).
+#[derive(Clone, Copy)]
+pub struct DirectMap {
+    pub slots: *const u16,
+    pub n_slots: usize,
+    pub plain: *const usize,
+}
+
+/// The host bytes behind `[addr, addr + len)` of `e`'s memory, if its map has
+/// them in one plain run.
+#[inline(always)]
+fn direct(e: &dyn SimEngine, addr: u32, len: usize) -> Option<*mut u8> {
+    direct_in(e.direct_map()?, addr, len)
+}
+
+/// [`direct`] for several runs at once, all or none.
+#[inline(always)]
+fn directs<const N: usize>(e: &dyn SimEngine, runs: [(u32, usize); N]) -> Option<[*mut u8; N]> {
+    let m = e.direct_map()?;
+    let mut out = [core::ptr::null_mut(); N];
+    for (p, (addr, len)) in out.iter_mut().zip(runs) {
+        *p = direct_in(m, addr, len)?;
+    }
+    Some(out)
+}
+
+#[inline(always)]
+fn direct_in(m: &DirectMap, addr: u32, len: usize) -> Option<*mut u8> {
+    let first = (addr / 4) as usize;
+    let last = (addr as usize + len.max(1) - 1) / 4;
+    if last >= m.n_slots {
+        return None;
+    }
+    let (k, k2) = unsafe { (*m.slots.add(first), *m.slots.add(last)) };
+    if k != k2 {
+        return None;
+    }
+    match unsafe { *m.plain.add(k as usize) } {
+        0 => None,
+        base => Some(base.wrapping_add(addr as usize) as *mut u8),
+    }
+}
+
+/// `memcpy` without the call for the widths of a scalar; in wasm a
+/// `memory.copy` is one into the host.
+#[inline(always)]
+unsafe fn move_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    unsafe {
+        match len {
+            8 => dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned()),
+            4 => dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned()),
+            _ => core::ptr::copy_nonoverlapping(src, dst, len),
+        }
+    }
+}
+
+/// `e.read_bytes`, without the call where the engine's [`DirectMap`] allows.
+#[inline]
+pub fn mem_read(e: &dyn SimEngine, addr: u32, buf: &mut [u8]) -> Result<()> {
+    match direct(e, addr, buf.len()) {
+        Some(p) => {
+            unsafe { move_bytes(p, buf.as_mut_ptr(), buf.len()) };
+            Ok(())
+        }
+        None => e.read_bytes(addr, buf),
+    }
+}
+
+/// `e.write_bytes`, likewise.
+#[inline]
+pub fn mem_write(e: &mut dyn SimEngine, addr: u32, buf: &[u8]) -> Result<()> {
+    match direct(e, addr, buf.len()) {
+        Some(p) => {
+            unsafe { move_bytes(buf.as_ptr(), p, buf.len()) };
+            Ok(())
+        }
+        None => e.write_bytes(addr, buf),
+    }
+}
+
+/// `e.copy_bytes`, likewise.
+pub fn mem_copy(e: &mut dyn SimEngine, from: u32, to: u32, len: usize) -> Result<()> {
+    match directs(e, [(from, len), (to, len)]) {
+        Some([src, dst]) => {
+            unsafe { core::ptr::copy(src, dst, len) };
+            Ok(())
+        }
+        None => e.copy_bytes(from, to, len),
+    }
+}
+
 pub fn read_i32(e: &dyn SimEngine, addr: u32) -> Result<i32> {
     let mut b = [0u8; 4];
-    e.read_bytes(addr, &mut b)?;
+    mem_read(e, addr, &mut b)?;
     Ok(i32::from_le_bytes(b))
 }
 
 /// Read one little-endian f64 from linear memory at byte address `addr`.
 pub fn read_f64(e: &dyn SimEngine, addr: u32) -> Result<f64> {
     let mut b = [0u8; 8];
-    e.read_bytes(addr, &mut b)?;
+    mem_read(e, addr, &mut b)?;
     Ok(f64::from_le_bytes(b))
 }
 
 /// Write one little-endian f64 to linear memory at byte address `addr`.
 pub fn write_f64(e: &mut dyn SimEngine, addr: u32, v: f64) -> Result<()> {
-    e.write_bytes(addr, &v.to_le_bytes())
+    mem_write(e, addr, &v.to_le_bytes())
 }
 
 /// Read a contiguous run of little-endian f64 starting at `addr`.
 pub fn read_f64s(e: &dyn SimEngine, addr: u32, out: &mut [f64]) -> Result<()> {
-    let mut bytes = vec![0u8; out.len() * 8];
-    e.read_bytes(addr, &mut bytes)?;
-    for (i, v) in out.iter_mut().enumerate() {
-        *v = f64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 8) };
+        mem_read(e, addr, bytes)
     }
-    Ok(())
+    #[cfg(target_endian = "big")]
+    {
+        let mut bytes = vec![0u8; out.len() * 8];
+        mem_read(e, addr, &mut bytes)?;
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = f64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        Ok(())
+    }
 }
 
 /// Write a contiguous run of little-endian f64 starting at `addr`.
 pub fn write_f64s(e: &mut dyn SimEngine, addr: u32, v: &[f64]) -> Result<()> {
-    let mut bytes = vec![0u8; v.len() * 8];
-    for (i, x) in v.iter().enumerate() {
-        bytes[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        mem_write(e, addr, unsafe {
+            core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8)
+        })
     }
-    e.write_bytes(addr, &bytes)
+    #[cfg(target_endian = "big")]
+    {
+        let mut bytes = vec![0u8; v.len() * 8];
+        for (i, x) in v.iter().enumerate() {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+        }
+        mem_write(e, addr, &bytes)
+    }
+}
+
+/// `n` zeroed bytes for `f`, on the stack when few: for the regions a step
+/// reads and writes whole.
+fn scratch<R>(n: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const STACK: usize = 1024;
+    if n <= STACK {
+        let mut b = core::mem::MaybeUninit::<[u8; STACK]>::uninit();
+        let b = unsafe { core::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, n) };
+        b.fill(0);
+        f(b)
+    } else {
+        f(&mut vec![0u8; n])
+    }
 }
 
 /// Write one little-endian i32 to linear memory at byte address `addr`.
 pub(crate) fn write_i32(e: &mut dyn SimEngine, addr: u32, v: i32) -> Result<()> {
-    e.write_bytes(addr, &v.to_le_bytes())
+    mem_write(e, addr, &v.to_le_bytes())
 }
 
 /// Move the model clock. C pairs `timeValue = t` with `externalInputUpdate` +
@@ -2499,7 +2752,7 @@ fn format_g15(v: f64) -> String {
 /// (`simulationUpdate`, which sets `noThrowAsserts`) as `info`, one met anywhere
 /// else — initialization, the terminal step — as `warning`.
 fn check_asserts(e: &mut dyn SimEngine, sim_data: u32, _layout: &SimLayout, level: omclog::LogType) -> Result<()> {
-    e.call1_if_present("functionCheckAsserts", sim_data)?;
+    e.call_step(StepFn::CheckAsserts, sim_data)?;
     drain_asserts(e, sim_data, level, true)?;
     Ok(())
 }
@@ -2630,6 +2883,23 @@ pub fn log_assert_block(info: &AssertInfo, cond: &str, time: f64, initial: bool)
 
 /// What the open window has seen: the first assertion suppressed in it, and
 /// whether an event was handled — which is what decides its fate.
+static DISCRETE_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// An event: the discrete state may have changed, and with it what was derived
+/// from it.
+fn note_event() {
+    rethrow_store::note_event();
+    note_discrete_change();
+}
+
+fn note_discrete_change() {
+    DISCRETE_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+fn discrete_epoch() -> u32 {
+    DISCRETE_EPOCH.load(Ordering::Relaxed)
+}
+
 mod rethrow_store {
     use super::AssertInfo;
     #[cfg(feature = "std")]
@@ -2984,10 +3254,7 @@ fn init_model(
     // that neither integrates (no states) nor crosses (no zero crossings) reaches no
     // other writer, and would spend the whole run in initialization mode.
     write_i32(e, sim_data + layout.rel_fresh_off, 0)?;
-    if layout.n_zc > 0 {
-        save_zc_pre(e, sim_data, layout)?;
-        e.call2(MODEL_FN_ZC, sim_data, sim_data + layout.zc_off)?;
-    }
+    save_zero_crossings(e, sim_data, layout, true)?;
     write_i32(e, sim_data + layout.initial_off, 0)?;
     // C's `initializeModel` ends with `checkForAsserts` — before the
     // initialization-success line.
@@ -3004,6 +3271,8 @@ fn run_initialization_impl(
     model: Option<&SimMeta>,
 ) -> Result<()> {
     omclog::info(omclog::INIT, false, "### START INITIALIZATION ###");
+    // An FMU in initialization mode can run this repeatedly.
+    reset_relations_settled(e, sim_data, layout)?;
     init_report::reset();
     // Initialization throws on a failed assert (C clears `noThrowAsserts` here).
     let _ = rethrow_store::take();
@@ -3647,14 +3916,23 @@ fn capture_row_values(e: &dyn SimEngine, rows: &mut Vec<f64>, sim_data: u32, lay
     };
     rows.push(read_f64(e, sim_data + TIME_OFF)?);
     push_f64s(rows, sim_data + layout.real_off, layout.n_reals_row() - 1)?;
-    let mut ints = vec![0u8; ((layout.n_int_alg() + layout.n_bool_alg()) * 4) as usize];
-    let (int_bytes, bool_bytes) = ints.split_at_mut((layout.n_int_alg() * 4) as usize);
-    e.read_bytes(sim_data + layout.int_off, int_bytes)?;
-    e.read_bytes(sim_data + layout.bool_off, bool_bytes)?;
-    rows.extend(
-        ints.chunks_exact(4)
-            .map(|b| i32::from_le_bytes(b.try_into().unwrap()) as f64),
-    );
+    for (off, n) in [
+        (layout.int_off, layout.n_int_alg()),
+        (layout.bool_off, layout.n_bool_alg()),
+    ] {
+        let n = n as usize;
+        match direct(e, sim_data + off, n * 4) {
+            Some(p) => rows.extend((0..n).map(|i| unsafe { p.cast::<i32>().add(i).read_unaligned() } as f64)),
+            None => scratch(n * 4, |b| {
+                mem_read(e, sim_data + off, b)?;
+                rows.extend(
+                    b.chunks_exact(4)
+                        .map(|b| i32::from_le_bytes(b.try_into().unwrap()) as f64),
+                );
+                Ok::<(), &'static str>(())
+            })?,
+        }
+    }
     // Zero for every solver but IDA, which refreshes it from `IDAGetSens`.
     push_f64s(rows, sim_data + layout.sens_off, layout.n_sens)?;
     for i in 0..layout.n_str_alg() {
@@ -3888,17 +4166,31 @@ fn steady_state_reached(e: &dyn SimEngine, sim_data: u32, layout: &SimLayout) ->
     Ok(true)
 }
 
-/// C's `updateContinuousSystem`: recompute everything an output row reads. A
-/// `--daeMode` model has no explicit ODE, so that is one algebraic-stage residual.
-/// C's `function_storeDelayed` + `function_storeSpatialDistribution`, the tail of
-/// `updateContinuousSystem`: the operators with an internal history record the point
-/// the model was last evaluated at. A model without any skips it entirely.
+/// Commit operator histories after evaluating an accepted point and locating its events.
 pub fn store_operators(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
     if !layout.has_history_ops {
         return Ok(());
     }
     e.call1_if_present("functionStoreDelayed", sim_data)?;
-    e.call1_if_present("functionStoreSpatialDistribution", sim_data)
+    commit_spatial(e, sim_data)
+}
+
+pub fn commit_spatial(e: &mut dyn SimEngine, sim_data: u32) -> Result<()> {
+    e.call1_if_present("functionStoreSpatialDistribution", sim_data)?;
+    if e.spatial_history(SpatialHistory::Needed) {
+        Err(ASSERT_ERR)
+    } else {
+        Ok(())
+    }
+}
+
+fn store_spatial(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+    if layout.compiled_dae_mode {
+        e.call2(MODEL_FN_DAE, sim_data, eval_stage::ALGEBRAIC)?;
+    } else {
+        eval_ode(e, sim_data, layout)?;
+    }
+    commit_spatial(e, sim_data)
 }
 
 /// [`store_operators`] at an accepted point the model has not been evaluated at yet:
@@ -3945,10 +4237,15 @@ fn eval_event_left(
 
 pub fn eval_continuous(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
     if layout.compiled_dae_mode {
-        return e.call2(MODEL_FN_DAE, sim_data, eval_stage::ALGEBRAIC);
+        e.call2(MODEL_FN_DAE, sim_data, eval_stage::ALGEBRAIC)?;
+    } else {
+        e.call_continuous(sim_data)?;
     }
-    e.call1("functionODE", sim_data)?;
-    e.call1("functionAlgebraics", sim_data)
+    if layout.has_spatial_distribution && e.spatial_history(SpatialHistory::Needed) {
+        Err(ASSERT_ERR)
+    } else {
+        Ok(())
+    }
 }
 
 /// `functionODE` alone: the derivative slots for the state the integrator last
@@ -3957,7 +4254,7 @@ fn eval_ode(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<
     if layout.compiled_dae_mode {
         return e.call2(MODEL_FN_DAE, sim_data, eval_stage::DYNAMIC);
     }
-    e.call1("functionODE", sim_data)
+    e.call_step(StepFn::Ode, sim_data)
 }
 
 /// One pass of C's `functionDAE`, which evaluates `allEquations` once.
@@ -3973,7 +4270,7 @@ pub fn eval_zc_equations(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayou
     if layout.compiled_dae_mode {
         return e.call2(MODEL_FN_DAE, sim_data, eval_stage::ZEROCROSS);
     }
-    e.call1("functionZeroCrossingsEquations", sim_data)
+    e.call_step(StepFn::ZcEquations, sim_data)
 }
 
 /// Emit one result row from SimData at `time`, recomputing `functionODE`/
@@ -4181,8 +4478,8 @@ fn save_pre_real(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Re
         return Ok(());
     }
     let mut buf = vec![0u8; bytes];
-    e.read_bytes(sim_data + layout.real_off, &mut buf)?;
-    e.write_bytes(sim_data + layout.pre_real_off, &buf)
+    mem_read(e, sim_data + layout.real_off, &mut buf)?;
+    mem_write(e, sim_data + layout.pre_real_off, &buf)
 }
 
 /// C's per-step `rotateRingBuffer` + `continueSimulationData`
@@ -4201,7 +4498,8 @@ fn save_old_real(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Re
     if !layout.has_old_real {
         return Ok(());
     }
-    e.copy_bytes(
+    mem_copy(
+        e,
         sim_data + layout.real_off,
         sim_data + layout.old_real_off,
         layout.real_bytes(),
@@ -4212,6 +4510,9 @@ fn save_old_real(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Re
 /// `storePreValues`), so `$PRE.<var>` reads the current value. Used at init to
 /// seed `pre` from the start values before the initial system solves.
 fn seed_pre_from_live(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+    if e.seed_pre_values() {
+        return Ok(());
+    }
     let regions = [
         (
             layout.real_off,
@@ -4225,7 +4526,7 @@ fn seed_pre_from_live(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) 
         if bytes == 0 {
             continue;
         }
-        e.copy_bytes(sim_data + live, sim_data + pre, bytes as usize)?;
+        mem_copy(e, sim_data + live, sim_data + pre, bytes as usize)?;
     }
     e.store_pre_strings();
     Ok(())
@@ -4301,8 +4602,8 @@ fn set_all_vars_to_start(
         return Ok(());
     }
     let mut buf = vec![0u8; bytes];
-    e.read_bytes(sim_data + layout.start_off, &mut buf)?;
-    e.write_bytes(sim_data + layout.real_off, &buf)
+    mem_read(e, sim_data + layout.start_off, &mut buf)?;
+    mem_write(e, sim_data + layout.real_off, &buf)
 }
 
 /// Upper bound on discrete-update iterations at one event: C's `maxEventIterations`
@@ -4318,9 +4619,12 @@ fn save_zc_pre(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Resu
     if layout.n_zc == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (layout.n_zc * 8) as usize];
-    e.read_bytes(sim_data + layout.zc_off, &mut buf)?;
-    e.write_bytes(sim_data + layout.zc_pre_off, &buf)
+    mem_copy(
+        e,
+        sim_data + layout.zc_off,
+        sim_data + layout.zc_pre_off,
+        (layout.n_zc * 8) as usize,
+    )
 }
 
 /// C's `sign()` (`omc_math.h`).
@@ -4337,36 +4641,194 @@ fn zsign(v: f64) -> i32 {
 /// C's `checkForStateEvent` (`events.c`): the crossings whose g-value changed sign
 /// against the held one. The root finding only supplies the time.
 fn zc_sign_changed(e: &dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<Vec<usize>> {
-    let mut out = Vec::new();
-    for i in 0..layout.n_zc {
-        let cur = read_f64(e, sim_data + layout.zc_off + i * 8)?;
-        let pre = read_f64(e, sim_data + layout.zc_pre_off + i * 8)?;
-        if zsign(cur) != zsign(pre) {
-            out.push(i as usize);
+    let n = layout.n_zc as usize;
+    if let Some([cur, pre]) = directs(
+        e,
+        [(sim_data + layout.zc_off, n * 8), (sim_data + layout.zc_pre_off, n * 8)],
+    ) {
+        let at = |p: *mut u8, i: usize| unsafe { p.cast::<f64>().add(i).read_unaligned() };
+        let flipped = |i: usize| zsign(at(cur, i)) != zsign(at(pre, i));
+        if !(0..n).any(flipped) {
+            return Ok(Vec::new());
         }
+        return Ok((0..n).filter(|&i| flipped(i)).collect());
     }
-    Ok(out)
+    scratch(n * 16, |b| {
+        let (cur, pre) = b.split_at_mut(n * 8);
+        mem_read(e, sim_data + layout.zc_off, cur)?;
+        mem_read(e, sim_data + layout.zc_pre_off, pre)?;
+        let at = |b: &[u8], i: usize| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        Ok((0..n).filter(|&i| zsign(at(cur, i)) != zsign(at(pre, i))).collect())
+    })
 }
 
 /// C's `saveZeroCrossings` (`model_help.c`), the tail of every `simulationUpdate`:
 /// hold, then recompute at the accepted point.
-fn save_zero_crossings(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<Vec<usize>> {
+/// `settle` records the settled relation state, which C does only in a simulation.
+fn save_zero_crossings(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout, settle: bool) -> Result<Vec<usize>> {
     if layout.n_zc == 0 {
         return Ok(Vec::new());
     }
+    if settle {
+        // The previous marked evaluation was at the point the solver accepted.
+        update_relations_settled(e, sim_data, layout)?;
+    }
     save_zc_pre(e, sim_data, layout)?;
-    e.call2(MODEL_FN_ZC, sim_data, sim_data + layout.zc_off)?;
+    match settle {
+        true => zero_crossings_marked(e, sim_data, layout)?,
+        false => {
+            e.call_zc(sim_data, sim_data + layout.zc_off)?;
+        }
+    }
     zc_sign_changed(e, sim_data, layout)
 }
 
 /// C's `saveZeroCrossingsAfterEvent` (`events.c`): recompute first, *then* hold, so
 /// the discrete update's own jump is not read as a crossing.
-fn save_zero_crossings_after_event(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+fn save_zero_crossings_after_event(
+    e: &mut dyn SimEngine,
+    sim_data: u32,
+    layout: &SimLayout,
+    settle: bool,
+) -> Result<()> {
     if layout.n_zc == 0 {
         return Ok(());
     }
-    e.call2(MODEL_FN_ZC, sim_data, sim_data + layout.zc_off)?;
+    if settle {
+        zero_crossings_marked(e, sim_data, layout)?;
+        update_relations_settled(e, sim_data, layout)?;
+    } else {
+        e.call_zc(sim_data, sim_data + layout.zc_off)?;
+    }
     save_zc_pre(e, sim_data, layout)
+}
+
+/// One little-endian i32 of `buf` at element `i`.
+fn i32_at(buf: &[u8], i: usize) -> i32 {
+    i32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap())
+}
+
+/// C's `functionZeroCrossingsMarked` (`model_help.c`): evaluate the zero crossings
+/// at a point that may be accepted and mark on which side the operands of each
+/// relation left the hysteresis band. An error leaves the mark set, as in C.
+fn zero_crossings_marked(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+    marked(e, sim_data, layout, |e| {
+        e.call_zc(sim_data, sim_data + layout.zc_off).map(|_| ())
+    })
+}
+
+/// Run `eval` with the mark set, after discarding the previous marks.
+fn marked<T>(
+    e: &mut dyn SimEngine,
+    sim_data: u32,
+    layout: &SimLayout,
+    eval: impl FnOnce(&mut dyn SimEngine) -> Result<T>,
+) -> Result<T> {
+    if layout.n_rel > 0 {
+        discard_relations_outside(e, sim_data, layout)?;
+        write_i32(e, sim_data + layout.mark_rel_outside_off, 1)?;
+    }
+    let v = eval(e)?;
+    if layout.n_rel > 0 {
+        write_i32(e, sim_data + layout.mark_rel_outside_off, 0)?;
+    }
+    Ok(v)
+}
+
+/// C's `updateRelationsSettled` (`model_help.c`): a relation is settled once its
+/// operands left the hysteresis band after its last switch, and stays settled
+/// until it switches again.
+fn update_relations_settled(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+    if layout.n_rel == 0 {
+        return Ok(());
+    }
+    let n = layout.n_rel as usize;
+    if let Some([mark, stored, settled, outside]) = directs(
+        e,
+        [
+            (sim_data + layout.mark_rel_outside_off, 4),
+            (sim_data + layout.stored_rel_off, n * 4),
+            (sim_data + layout.rel_settled_off, n * 4),
+            (sim_data + layout.rel_outside_off, n * 4),
+        ],
+    ) {
+        let mark = mark.cast::<i32>();
+        // An unfinished marked evaluation may have left marks from rejected points.
+        let finished = unsafe { mark.read_unaligned() } == 0;
+        unsafe { mark.write_unaligned(0) };
+        let (stored, settled, outside) = (stored.cast::<i32>(), settled.cast::<i32>(), outside.cast::<i32>());
+        for i in 0..n {
+            unsafe {
+                let value = stored.add(i).read_unaligned();
+                if settled.add(i).read_unaligned() != value {
+                    let v = if finished && outside.add(i).read_unaligned() == value {
+                        value
+                    } else {
+                        -1
+                    };
+                    settled.add(i).write_unaligned(v);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let finished = read_i32(e, sim_data + layout.mark_rel_outside_off)? == 0;
+    write_i32(e, sim_data + layout.mark_rel_outside_off, 0)?;
+    scratch(n * 12, |b| {
+        let (stored, rest) = b.split_at_mut(n * 4);
+        let (settled, outside) = rest.split_at_mut(n * 4);
+        mem_read(e, sim_data + layout.stored_rel_off, stored)?;
+        mem_read(e, sim_data + layout.rel_settled_off, settled)?;
+        mem_read(e, sim_data + layout.rel_outside_off, outside)?;
+        for i in 0..n {
+            let value = i32_at(stored, i);
+            if i32_at(settled, i) != value {
+                let v = if finished && i32_at(outside, i) == value {
+                    value
+                } else {
+                    -1
+                };
+                settled[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        mem_write(e, sim_data + layout.rel_settled_off, settled)
+    })
+}
+
+/// C's `discardRelationsOutside` (`model_help.c`): forget the marks of the last
+/// marked evaluation.
+fn discard_relations_outside(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+    if layout.n_rel == 0 {
+        return Ok(());
+    }
+    let len = layout.n_rel as usize * 4;
+    let mark = sim_data + layout.mark_rel_outside_off;
+    if let Some([p, mark]) = directs(e, [(sim_data + layout.rel_outside_off, len), (mark, 4)]) {
+        unsafe {
+            core::ptr::write_bytes(p, 0xff, len);
+            mark.cast::<i32>().write_unaligned(0);
+        }
+        return Ok(());
+    }
+    scratch(len, |b| {
+        b.fill(0xff);
+        mem_write(e, sim_data + layout.rel_outside_off, b)
+    })?;
+    write_i32(e, mark, 0)
+}
+
+/// C's `resetRelationsSettled` (`model_help.c`): forget the settled state, e.g.
+/// when initialization starts again.
+fn reset_relations_settled(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<()> {
+    if layout.n_rel == 0 {
+        return Ok(());
+    }
+    mem_write(
+        e,
+        sim_data + layout.rel_settled_off,
+        &(-1i32).to_le_bytes().repeat(layout.n_rel as usize),
+    )?;
+    discard_relations_outside(e, sim_data, layout)
 }
 
 /// Copy `relations[]` into the held relation snapshot at `stored_rel_off`. The
@@ -4378,9 +4840,12 @@ fn store_relations(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout) -> 
     if layout.n_rel == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (layout.n_rel * 4) as usize];
-    e.read_bytes(sim_data + layout.relations_off, &mut buf)?;
-    e.write_bytes(sim_data + layout.stored_rel_off, &buf)
+    mem_copy(
+        e,
+        sim_data + layout.relations_off,
+        sim_data + layout.stored_rel_off,
+        (layout.n_rel * 4) as usize,
+    )
 }
 
 /// C's `updateDiscreteSystem` prologue: recompute every relation exactly, then
@@ -4859,9 +5324,12 @@ fn update_relations_pre(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout
     if layout.n_rel == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (layout.n_rel * 4) as usize];
-    e.read_bytes(sim_data + layout.relations_off, &mut buf)?;
-    e.write_bytes(sim_data + layout.relations_pre_off, &buf)
+    mem_copy(
+        e,
+        sim_data + layout.relations_off,
+        sim_data + layout.relations_pre_off,
+        (layout.n_rel * 4) as usize,
+    )
 }
 
 /// Evaluate the zero-crossing functions at `time` with the current discrete state,
@@ -4871,11 +5339,30 @@ fn update_relations_pre(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout
 /// re-evaluates relations regardless of the flag.
 fn read_zero_crossings(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout, out: &mut [f64]) -> Result<()> {
     write_i32(e, sim_data + layout.rel_fresh_off, 0)?;
-    e.call2(MODEL_FN_ZC, sim_data, sim_data + layout.zc_off)?;
+    e.call_zc(sim_data, sim_data + layout.zc_off)?;
     for (i, v) in out.iter_mut().enumerate() {
         *v = read_f64(e, sim_data + layout.zc_off + (i as u32) * 8)?;
     }
     Ok(())
+}
+
+/// [`read_zero_crossings`] as C's marked evaluation (`functionZeroCrossingsMarked`):
+/// at a point that may be accepted, record on which side each relation's operands
+/// left the hysteresis band.
+fn read_zero_crossings_marked(e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout, out: &mut [f64]) -> Result<()> {
+    marked(e, sim_data, layout, |e| read_zero_crossings(e, sim_data, layout, out))
+}
+
+/// [`save_zero_crossings_after_event`] for a walk that keeps the values in `out`.
+fn read_zero_crossings_after_event(
+    e: &mut dyn SimEngine,
+    sim_data: u32,
+    layout: &SimLayout,
+    out: &mut [f64],
+) -> Result<()> {
+    read_zero_crossings_marked(e, sim_data, layout, out)?;
+    update_relations_settled(e, sim_data, layout)?;
+    save_zc_pre(e, sim_data, layout)
 }
 
 /// C's `bisection`: the crossings at `time` off their own equations. A subset, so
@@ -4910,7 +5397,12 @@ fn update_zero_crossings(
     time: f64,
     out: &mut [f64],
     keep: bool,
+    marked: bool,
 ) -> Result<()> {
+    // C's marked evaluation at a point that may be accepted, after committing the last one.
+    if marked {
+        update_relations_settled(e, sim_data, layout)?;
+    }
     // Flush older ones, so only this pass's are in hand below.
     drain_asserts(e, sim_data, omclog::INFO, true)?;
     write_i32(e, sim_data + layout.nls_fail_off, 0)?;
@@ -4920,7 +5412,10 @@ fn update_zero_crossings(
     if !keep {
         let _ = e.take_pending_warnings();
     }
-    read_zero_crossings(e, sim_data, layout, out)
+    match marked {
+        true => read_zero_crossings_marked(e, sim_data, layout, out),
+        false => read_zero_crossings(e, sim_data, layout, out),
+    }
 }
 
 /// Whether any zero-crossing value changed sign between `a` and `b` — i.e. a state
@@ -4981,12 +5476,12 @@ fn locate_zc_root(
 /// discrete update has reached a fixed point.
 pub fn discrete_snapshot(e: &dyn SimEngine, sim_data: u32, layout: &SimLayout) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; (layout.n_rel * 4) as usize];
-    e.read_bytes(sim_data + layout.relations_off, &mut buf)?;
+    mem_read(e, sim_data + layout.relations_off, &mut buf)?;
     event_dump_store::with(|d| {
         for &(off, len) in &d.runs {
             let at = buf.len();
             buf.resize(at + len as usize, 0);
-            e.read_bytes(sim_data + off, &mut buf[at..])?;
+            mem_read(e, sim_data + off, &mut buf[at..])?;
         }
         Ok(())
     })?;
@@ -5038,6 +5533,7 @@ fn iterate_discrete_from(
     mut dae: Option<&mut (dyn FnMut(&mut dyn SimEngine) -> Result<()> + '_)>,
 ) -> Result<()> {
     rtclock::tick(rtclock::DISCRETE); // C's `callStatistics.updateDiscreteSystem`
+    note_discrete_change();
     // Each pass freezes `relationsPre = relations` so the NLS in `functionODE` holds
     // this pass's relations, then re-evaluates the continuous system; the discrete
     // state settles across passes. Comparing the snapshot before and after the
@@ -5114,6 +5610,8 @@ pub struct Samples {
     active_off: u32,
     /// The next time a relation on `time` switches ([`MODEL_FN_NEXT_TIME_EVENT`]).
     relation_next: f64,
+    /// The [`discrete_epoch`] `relation_next` was computed in.
+    relation_epoch: Option<u32>,
     /// Such a switch at or after it is not scheduled: a simulation ends there.
     relation_horizon: f64,
 }
@@ -5129,6 +5627,7 @@ impl Samples {
         if next.len() == self.next.len() {
             self.next.copy_from_slice(next);
         }
+        self.relation_epoch = None;
     }
 
     /// Read the start/interval pairs `initSample` wrote into the sample region.
@@ -5155,16 +5654,28 @@ impl Samples {
             interval,
             active_off: sim_data + layout.sample_active_off,
             relation_next: f64::INFINITY,
+            relation_epoch: None,
             relation_horizon: f64::INFINITY,
         })
     }
 
     pub fn set_relation_horizon(&mut self, t: f64) {
         self.relation_horizon = t;
+        self.relation_epoch = None;
     }
 
     /// Recompute the next time a relation on `time` switches, as seen from `t`.
+    /// A switch at `t` itself, where the integrator stopped on its stop time, is
+    /// due until an event at `t` handles it, as C's `nextSampleEvent` is. As C's
+    /// `updateNextSampleEvent`, only an event moves a switch still ahead.
     pub fn refresh(&mut self, e: &mut dyn SimEngine, sim_data: u32, t: f64) -> Result<()> {
+        if self.relation_next == t {
+            return Ok(());
+        }
+        let epoch = discrete_epoch();
+        if self.relation_epoch == Some(epoch) && t < self.relation_next {
+            return Ok(());
+        }
         let saved = read_f64(e, sim_data + TIME_OFF)?;
         write_f64(e, sim_data + TIME_OFF, t)?;
         let called = e.call1_if_present_raw(MODEL_FN_NEXT_TIME_EVENT, sim_data);
@@ -5177,6 +5688,7 @@ impl Samples {
         } else {
             f64::INFINITY
         };
+        self.relation_epoch = Some(epoch);
         Ok(())
     }
 
@@ -5186,6 +5698,14 @@ impl Samples {
         (0..self.next.len())
             .filter(move |&k| self.next[k] <= t + SAMPLE_EPS)
             .map(move |k| (k, self.start[k], self.interval[k]))
+    }
+
+    /// C's `updateNextSampleEvent` at the end of `handleEvents`: the event at `t`
+    /// updated the relations, so a switch at `t` is no longer due.
+    pub fn event_handled(&mut self, t: f64) {
+        if self.relation_next <= t {
+            self.relation_next = f64::INFINITY;
+        }
     }
 
     /// Whether the next time event comes from a relation on `time` alone.
@@ -5205,7 +5725,8 @@ impl Samples {
     /// flags and advance the fired samples by their interval. `t` is written as
     /// the current simulation time first.
     pub fn fire(&mut self, e: &mut dyn SimEngine, sim_data: u32, layout: &SimLayout, t: f64) -> Result<()> {
-        rethrow_store::note_event();
+        note_event();
+        self.event_handled(t);
         let mut fired = vec![false; self.next.len()];
         for k in 0..self.next.len() {
             if self.next[k] <= t + SAMPLE_EPS {
@@ -5299,7 +5820,7 @@ fn fire_clocks(
             break;
         }
         any = true;
-        rethrow_store::note_event();
+        note_event();
         did_event |= fired == Fired::Event;
         if fired == Fired::Event {
             // C's pre-event row: after the partition ran, unlike the tick's own row.
@@ -5409,7 +5930,7 @@ fn event_update_inner(
     time: f64,
     mut dae: Option<&mut (dyn FnMut(&mut dyn SimEngine) -> Result<()> + '_)>,
 ) -> Result<EventUpdate> {
-    rethrow_store::note_event();
+    note_event();
     let n_states = layout.n_states as usize;
     let states_base = sim_data + layout.real_off;
     let mut before = vec![0.0f64; n_states];
@@ -5550,8 +6071,10 @@ fn choose_solver_method(method: &str, dae_mode: bool, no_states: bool) -> &str {
                 ("euler", ", because the model has no states.")
             } else if dae_mode {
                 ("ida", ", because the model was compiled with --daeMode.")
+            } else if crate::simflags::cvode_linked() {
+                ("cvode", ", the default ODE solver.")
             } else {
-                ("dassl", ", the default ODE solver.")
+                ("dassl", ", the default ODE solver without SUNDIALS.")
             };
             omclog::info!(omclog::SOLVER, false, "-s=auto chooses solver method {chosen}{reason}");
             chosen
@@ -5590,7 +6113,15 @@ fn resolve_sim_solver_method<'a>(method: &'a str, layout: &SimLayout) -> Result<
         true => layout.n_dae_res + layout.n_dae_alg < 1,
         false => layout.n_states < 1,
     };
-    let method = choose_solver_method(read_solver_method(method)?, layout.compiled_dae_mode, no_states);
+    let method = read_solver_method(method)?;
+    if is_dassl(method) {
+        omclog::warning!(
+            omclog::STDOUT,
+            false,
+            "Integration method dassl is deprecated and will be removed in OpenModelica 2.0.0. Use ida instead."
+        );
+    }
+    let method = choose_solver_method(method, layout.compiled_dae_mode, no_states);
     if no_states && (layout.compiled_dae_mode || method != "optimization") {
         if method != "euler" {
             omclog::info!(
@@ -5723,7 +6254,7 @@ fn make_driver_resolved(
     // A clocked partition is an event source too, and only `EventsDriver` has the
     // timer list and the consistent restart a tick needs.
     let events = layout.n_samples > 0 || layout.n_zc > 0 || !model.clocks.is_empty();
-    if events || method == "gbode" || layout.dae_mode() {
+    if events || method == "gbode" || layout.dae_mode() || layout.has_spatial_distribution {
         let label = match method {
             "cvode" => "cvode-events",
             "ida" if events => "ida-events",
@@ -5823,280 +6354,404 @@ pub fn drive(
     host_driven: bool,
     bench: bool,
 ) -> Result<(RunResult, &'static str)> {
-    // The host clears any stale cancel request before entering the driver (it owns
-    // the cancel flag; the driver only polls it via the installed hook).
-    let layout = &model.layout;
-    let n_reals = layout.n_row_total();
-    let n_rows = model.n_output_rows();
-    set_time_only_rows(model);
-    let start = model.start_time;
-    let stop = model.stop_time;
-
-    // C's `measure_time_flag`: the clocks run only when the block that renders
-    // them will be printed.
-    // `+profiling` is C's other `measure_time_flag` source.
-    // `-cpu` too: its column reads the total clock.
-    rtclock::reset(
-        omclog::active(omclog::STATS)
-            || omclog::active(omclog::STATS_V)
-            || model.prof.is_some()
-            || layout.extra_cols & crate::EXTRA_CPU_TIME != 0,
-    );
-    rtclock::tick(rtclock::TOTAL);
-    track_solver_steps(layout.extra_cols & crate::EXTRA_SOLVER_STEPS != 0);
-    #[cfg(feature = "std")]
-    rt_sync::arm(model.start_time, model.step_size());
-    let lv_time = crate::simflags::with_flags(|f| f.lv_time);
-    if let Some((t0, t1)) = lv_time {
-        omclog::info!(
-            omclog::STDOUT,
-            false,
-            "Time dependent logging enabled. Activate logging in interval [{t0:.6}, {t1:.6}]",
-        );
-        // C reactivates the streams before `callSolver` when the run starts inside the window.
-        if start >= t0 {
-            omclog::reactivate();
-            e.set_log_mask(omclog::mask());
-        }
-    }
-    rtclock::tick(rtclock::PREINIT);
-    crate::profiling::start(e, model);
-
-    let mut stats = SolveStats::default();
-    let use_events = layout.n_samples > 0 || layout.n_zc > 0 || !model.clocks.is_empty();
-    let method = resolve_sim_solver_method(method, layout)?;
-
-    let mut label = "";
-    let outcome = (|| -> Result<Vec<f64>> {
-        // `optimize()`: C's `solver_main` initializes the model, then the loop makes a
-        // single `S_OPTIMIZATION` step and breaks — every result row comes from the
-        // optimizer's own `res2file`, and neither the initial nor the terminal row is
-        // emitted around it.
-        if method == "optimization" {
-            // C's `solver_main_step`: with neither a state nor an input there is
-            // nothing to optimize, and it runs explicit Euler instead.
-            let nothing_to_optimize = layout.n_states == 0 && model.opt.as_ref().is_none_or(|o| o.inputs.is_empty());
-            if nothing_to_optimize {
-                label = "euler-host";
-                let (mut driver, _) = make_driver_resolved(e, model, sim_data, "euler")
-                    .map_err(|err| enrich_trap_init(e, err, model.start_time))?;
-                open_result(e, model, sim_data)?;
-                loop {
-                    match driver
-                        .advance(e, model, f64::INFINITY)
-                        .map_err(|err| enrich_trap(e, err))?
-                    {
-                        Advance::Done | Advance::Terminated => break,
-                        Advance::Cancelled => return Err("simulation cancelled"),
-                        Advance::Running => continue,
-                    }
-                }
-                driver.fill_stats(model, &mut stats);
-                let mut rows = driver.take_rows();
-                emit_terminal_row(e, &mut rows, sim_data, layout, driver.terminal_time())?;
-                return Ok(rows);
-            }
-            label = "optimization";
-            if !crate::optimization::AVAILABLE {
-                omclog::warning(omclog::STDOUT, false, crate::optimization::UNAVAILABLE);
-                return Err(crate::optimization::UNAVAILABLE);
-            }
-            #[cfg(all(ipopt, feature = "std"))]
-            {
-                // C's `initialize{Linear,Nonlinear}Systems` run whatever the
-                // method; the others reach them through `make_driver_resolved`.
-                solver_setup(e, model, sim_data)?;
-                run_initialization_model(e, sim_data, model).map_err(|err| enrich_trap_init(e, err, start))?;
-                open_result(e, model, sim_data)?;
-                // What `runOptimizer` throws before it starts, which `solver_main`'s
-                // catch retries once before the run ends.
-                let setup_error = match &model.opt {
-                    None => Some(crate::optimization::NOT_COMPILED),
-                    Some(o) => o.setup_error.as_deref(),
-                };
-                if let Some(msg) = setup_error {
-                    omclog::debug(omclog::ASSERT, false, msg);
-                    omclog::warning(
-                        omclog::STDOUT,
-                        false,
-                        "Integrator attempt to handle a problem with a called assert.",
-                    );
-                    omclog::debug(omclog::ASSERT, false, msg);
-                    omclog::info!(
-                        omclog::STDOUT,
-                        false,
-                        "model terminate | Simulation terminated by an assert at time: {}",
-                        format_g(read_f64(e, sim_data + TIME_OFF)?, 6),
-                    );
-                    return Err(ASSERT_ERR);
-                }
-                return crate::optimization::run_optimizer(e, model, sim_data).map_err(|err| enrich_trap(e, err));
-            }
-            #[cfg(not(all(ipopt, feature = "std")))]
-            unreachable!("optimization::AVAILABLE is false");
-        }
-        // `-csvInput` moves the inputs between steps, which the in-wasm loop cannot
-        // do: it never returns until it is done. Nor can it retry a step a model
-        // error threw in (C's `retrySimulationStep`), which is why a model that only
-        // reached `euler` for want of states -- where the loop saves nothing anyway,
-        // there being no integration -- keeps the host driver. `+profiling` also
-        // needs the row-emitting loop (`fmtEmitStep`), so it stays off this path.
-        if !use_events
-            && method == "euler"
-            && layout.n_states > 0
-            && layout.n_str_alg() == 0
-            && e.has_simulate_entry()
-            && !host_driven
-            && !csv_input_given()
-            && model.prof.is_none()
-            && model.parmod.is_none()
-            && model.resize.is_none()
-        {
-            // Fast in-wasm Euler (one host->wasm call; not resumable/cancellable).
-            label = "euler-wasm";
-            TIME_ONLY_ROWS.store(false, Ordering::Relaxed);
-            solver_setup(e, model, sim_data)?;
-            let mut rows = run_wasm(e, sim_data, n_reals, n_rows, model, start, stop, &mut stats)?;
-            open_result(e, model, sim_data)?;
-            emit_terminal_row(e, &mut rows, sim_data, layout, None)?;
-            return Ok(rows);
-        }
-        // enrich_trap: a trap in init/integration is usually a failed model assert().
-        let (mut driver, l) = make_driver_resolved(e, model, sim_data, method)
-            .map_err(|err| enrich_trap_init(e, err, model.start_time))?;
-        label = l;
-        open_result(e, model, sim_data)?;
-        // C's bracket up to `externalInputFree`: from here on the file drives the
-        // inputs. Initialization got its one application in `apply_external_input`.
-        #[cfg(feature = "std")]
-        let mut hook = crate::extinput::ExtInputHook::load(&model.inputs, crate::extinput::Slot::Live);
-        #[cfg(feature = "std")]
-        let _armed = hook.as_mut().map(crate::extinput::arm);
-        // Infinite budget runs to completion; the per-step cancel poll still lets a
-        // native embedder interrupt. `OMC_WASM_SIM_YIELD_MS` forces a finite budget to
-        // self-test yield/resume (must be `.mat`-identical to the un-yielded run).
-        let budget_ms = env_var("OMC_WASM_SIM_YIELD_MS")
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(f64::INFINITY);
-        loop {
-            let advanced = match driver.advance(e, model, budget_ms) {
-                Ok(a) => a,
-                // C's `performSimulation` catch.
-                Err(err) => match is_model_throw(err) && driver.retry_step(e, model)? {
-                    true => continue,
-                    false => {
-                        // C reports the counters of a failed run too.
-                        driver.fill_stats(model, &mut stats);
-                        // C reaches `simulationUpdate` even on a failed step: one
-                        // more evaluation where the integrator stopped, then the line.
-                        if let Some(t) = solver_fail_store::take() {
-                            let mut last = Vec::new();
-                            open_assert_window();
-                            let updated = emit_row(e, &mut last, sim_data, layout, t, stop);
-                            let _ = close_assert_window(e, sim_data).and(updated);
-                            omclog::info!(
-                                omclog::STDOUT,
-                                false,
-                                "model terminate | Integrator failed. | Simulation terminated at time {}",
-                                format_g(t, 6),
-                            );
-                        }
-                        let t = read_f64(e, sim_data + TIME_OFF).unwrap_or(f64::NAN);
-                        return Err(enrich_trap_sim(e, err, t));
-                    }
-                },
-            };
-            match advanced {
-                Advance::Done | Advance::Terminated => break,
-                Advance::Cancelled => return Err("simulation cancelled"),
-                Advance::Running => continue,
-            }
-        }
-        driver.fill_stats(model, &mut stats);
-        let mut rows = driver.take_rows();
-        emit_terminal_row(e, &mut rows, sim_data, layout, driver.terminal_time())?;
-        Ok(rows)
-    })();
-    if lv_time.is_some() {
-        omclog::deactivate();
-    }
-    let _ = bench;
-    // Before `outcome?`: a failed run is when the counters matter most.
-    #[cfg(feature = "std")]
-    if bench {
-        eprintln!(
-            "wasm-jit sim [{label}]: {} steps, {} residual evals, {} jacobian evals",
-            stats.steps, stats.res_evals, stats.jac_evals
-        );
-        let counters = e.rt_stats();
-        if counters.iter().any(|&c| c != 0) {
-            let line: Vec<String> = RT_STAT_NAMES
-                .iter()
-                .zip(counters.iter())
-                .map(|(n, c)| format!("{n}={c}"))
-                .collect();
-            eprintln!("wasm-jit sim [{label}]: {}", line.join(" "));
-        }
-    }
-    let mut rows = match outcome {
-        Ok(rows) => rows,
-        // C's `dataReconciliation(data, threadData, status)` with a non-zero status:
-        // the run failed, so the procedure writes its error report and exits.
-        Err(err) => {
-            report_run_failure(model);
-            stats.method = label;
-            rtclock::accumulate(rtclock::TOTAL);
-            (stats.timers, stats.tcalls) = rtclock::snapshot();
-            stats.systems = e.sys_stats();
-            failed_stats::set(stats);
-            return Err(err);
-        }
-    };
-    stats.method = label;
-
-    // C's `finishSimulation` order: this line, then the caller's LOG_STATS block.
-    let out_names = crate::simflags::with_flags(|f| f.output_vars.clone());
-    if !out_names.is_empty() {
-        let mut last = Vec::new();
-        // A time-only last row is the terminal one, and `SimData` still holds it.
-        if TIME_ONLY_ROWS.load(Ordering::Relaxed) && !rows.is_empty() {
-            capture_full_row(e, &mut last, sim_data, layout)?;
-        }
-        let rows = if last.is_empty() { &rows } else { &last };
-        write_output_vars(e, model, sim_data, rows, n_reals as usize, &out_names)?;
-    }
-    signal_stats(e, &stats);
-
-    // C runs the `-reconcile*` procedures between the solver and `linearize`, and
-    // prints their output after the run's success line — which is where the
-    // caller's capture split puts anything logged past the teardown below.
-    let (recon_log, recon_res) = reconcile(e, model, sim_data);
-    let lin = match recon_res.is_ok() {
-        true => crate::linearize::linearize(e, model, sim_data)?,
-        false => None,
-    };
-    let params = finalize_run(e, model, sim_data)?;
-    if !recon_log.is_empty() {
-        log_line(crate::omclog::STDOUT, crate::omclog::INFO, &recon_log);
-    }
-    recon_res?;
-    crate::parmod::finish();
-    finish_rows(&mut rows);
-    rtclock::accumulate(rtclock::TOTAL);
-    crate::profiling::end_of_run(e);
-    (stats.timers, stats.tcalls) = rtclock::snapshot();
-    stats.systems = e.sys_stats();
-    Ok((
-        RunResult {
-            rows,
-            n_reals,
-            params,
-            stats,
-            lin,
-        },
-        label,
-    ))
+    // Infinite budget runs to completion; the per-step cancel poll still lets a
+    // native embedder interrupt. `OMC_WASM_SIM_YIELD_MS` forces a finite budget to
+    // self-test yield/resume (must be `.mat`-identical to the un-yielded run).
+    let budget_ms = env_var("OMC_WASM_SIM_YIELD_MS")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(f64::INFINITY);
+    let mut run = Drive::start(e, model, sim_data, method, host_driven)?;
+    while !run.advance(e, model, budget_ms) {}
+    run.finish(e, model, bench)
 }
+
+/// [`drive`] in steps, for a caller that returns to its own loop between them:
+/// [`Drive::start`], [`Drive::advance`] until it says the run is over, then
+/// [`Drive::finish`].
+pub struct Drive {
+    sim_data: u32,
+    lv_time: Option<(f64, f64)>,
+    stats: SolveStats,
+    label: &'static str,
+    terminated: bool,
+    state: DriveState,
+}
+
+enum DriveState {
+    Running {
+        // Before `_hook`, whose address it holds.
+        #[cfg(feature = "std")]
+        _armed: Option<crate::extinput::Armed>,
+        #[cfg(feature = "std")]
+        _hook: Option<alloc::boxed::Box<crate::extinput::ExtInputHook>>,
+        driver: Box<dyn Driver>,
+    },
+    Finished(Result<Vec<f64>>),
+}
+
+impl Drive {
+    /// Initialize the model and open the result; a run that cannot be split
+    /// (optimization, the in-wasm Euler loop) is over when this returns.
+    pub fn start(
+        e: &mut (dyn SimEngine + 'static),
+        model: &SimModel,
+        sim_data: u32,
+        method: &str,
+        host_driven: bool,
+    ) -> Result<Drive> {
+        // The host clears any stale cancel request before entering the driver (it owns
+        // the cancel flag; the driver only polls it via the installed hook).
+        let layout = &model.layout;
+        let n_reals = layout.n_row_total();
+        let n_rows = model.n_output_rows();
+        set_time_only_rows(model);
+        let start = model.start_time;
+        let stop = model.stop_time;
+
+        // C's `measure_time_flag`: the clocks run only when the block that renders
+        // them will be printed.
+        // `+profiling` is C's other `measure_time_flag` source.
+        // `-cpu` too: its column reads the total clock.
+        rtclock::reset(
+            omclog::active(omclog::STATS)
+                || omclog::active(omclog::STATS_V)
+                || model.prof.is_some()
+                || layout.extra_cols & crate::EXTRA_CPU_TIME != 0,
+        );
+        rtclock::tick(rtclock::TOTAL);
+        track_solver_steps(layout.extra_cols & crate::EXTRA_SOLVER_STEPS != 0);
+        #[cfg(feature = "std")]
+        rt_sync::arm(model.start_time, model.step_size());
+        let lv_time = crate::simflags::with_flags(|f| f.lv_time);
+        if let Some((t0, t1)) = lv_time {
+            omclog::info!(
+                omclog::STDOUT,
+                false,
+                "Time dependent logging enabled. Activate logging in interval [{t0:.6}, {t1:.6}]",
+            );
+            // C reactivates the streams before `callSolver` when the run starts inside the window.
+            if start >= t0 {
+                omclog::reactivate();
+                e.set_log_mask(omclog::mask());
+            }
+        }
+        rtclock::tick(rtclock::PREINIT);
+        crate::profiling::start(e, model);
+
+        let mut stats = SolveStats::default();
+        let use_events = layout.n_samples > 0 || layout.n_zc > 0 || !model.clocks.is_empty();
+        let method = resolve_sim_solver_method(method, layout)?;
+
+        let mut label = "";
+        let state = (|| -> Result<DriveState> {
+            // `optimize()`: C's `solver_main` initializes the model, then the loop makes a
+            // single `S_OPTIMIZATION` step and breaks — every result row comes from the
+            // optimizer's own `res2file`, and neither the initial nor the terminal row is
+            // emitted around it.
+            if method == "optimization" {
+                // C's `solver_main_step`: with neither a state nor an input there is
+                // nothing to optimize, and it runs explicit Euler instead.
+                let nothing_to_optimize =
+                    layout.n_states == 0 && model.opt.as_ref().is_none_or(|o| o.inputs.is_empty());
+                if nothing_to_optimize {
+                    label = "euler-host";
+                    let (mut driver, _) = make_driver_resolved(e, model, sim_data, "euler")
+                        .map_err(|err| enrich_trap_init(e, err, model.start_time))?;
+                    open_result(e, model, sim_data)?;
+                    loop {
+                        match driver
+                            .advance(e, model, f64::INFINITY)
+                            .map_err(|err| enrich_trap(e, err))?
+                        {
+                            Advance::Done | Advance::Terminated => break,
+                            Advance::Cancelled => return Err("simulation cancelled"),
+                            Advance::Running => continue,
+                        }
+                    }
+                    driver.fill_stats(model, &mut stats);
+                    let mut rows = driver.take_rows();
+                    emit_terminal_row(e, &mut rows, sim_data, layout, driver.terminal_time())?;
+                    return Ok(DriveState::Finished(Ok(rows)));
+                }
+                label = "optimization";
+                if !crate::optimization::available() {
+                    omclog::warning(omclog::STDOUT, false, crate::optimization::UNAVAILABLE);
+                    return Err(crate::optimization::UNAVAILABLE);
+                }
+                #[cfg(all(ipopt, feature = "std"))]
+                {
+                    // C's `initialize{Linear,Nonlinear}Systems` run whatever the
+                    // method; the others reach them through `make_driver_resolved`.
+                    solver_setup(e, model, sim_data)?;
+                    run_initialization_model(e, sim_data, model).map_err(|err| enrich_trap_init(e, err, start))?;
+                    open_result(e, model, sim_data)?;
+                    // What `runOptimizer` throws before it starts, which `solver_main`'s
+                    // catch retries once before the run ends.
+                    let setup_error = match &model.opt {
+                        None => Some(crate::optimization::NOT_COMPILED),
+                        Some(o) => o.setup_error.as_deref(),
+                    };
+                    if let Some(msg) = setup_error {
+                        omclog::debug(omclog::ASSERT, false, msg);
+                        omclog::warning(
+                            omclog::STDOUT,
+                            false,
+                            "Integrator attempt to handle a problem with a called assert.",
+                        );
+                        omclog::debug(omclog::ASSERT, false, msg);
+                        omclog::info!(
+                            omclog::STDOUT,
+                            false,
+                            "model terminate | Simulation terminated by an assert at time: {}",
+                            format_g(read_f64(e, sim_data + TIME_OFF)?, 6),
+                        );
+                        return Err(ASSERT_ERR);
+                    }
+                    return crate::optimization::run_optimizer(e, model, sim_data)
+                        .map(|rows| DriveState::Finished(Ok(rows)))
+                        .map_err(|err| enrich_trap(e, err));
+                }
+                #[cfg(not(all(ipopt, feature = "std")))]
+                unreachable!("optimization::available() is false");
+            }
+            // `-csvInput` moves the inputs between steps, which the in-wasm loop cannot
+            // do: it never returns until it is done. Nor can it retry a step a model
+            // error threw in (C's `retrySimulationStep`), which is why a model that only
+            // reached `euler` for want of states -- where the loop saves nothing anyway,
+            // there being no integration -- keeps the host driver. `+profiling` also
+            // needs the row-emitting loop (`fmtEmitStep`), so it stays off this path.
+            if !use_events
+                && method == "euler"
+                && layout.n_states > 0
+                && layout.n_str_alg() == 0
+                && e.has_simulate_entry()
+                && !host_driven
+                && !csv_input_given()
+                && model.prof.is_none()
+                && model.parmod.is_none()
+                && model.resize.is_none()
+            {
+                // Fast in-wasm Euler (one host->wasm call; not resumable/cancellable).
+                label = "euler-wasm";
+                TIME_ONLY_ROWS.store(false, Ordering::Relaxed);
+                solver_setup(e, model, sim_data)?;
+                let mut rows = run_wasm(e, sim_data, n_reals, n_rows, model, start, stop, &mut stats)?;
+                open_result(e, model, sim_data)?;
+                emit_terminal_row(e, &mut rows, sim_data, layout, None)?;
+                return Ok(DriveState::Finished(Ok(rows)));
+            }
+            // enrich_trap: a trap in init/integration is usually a failed model assert().
+            let (driver, l) = make_driver_resolved(e, model, sim_data, method)
+                .map_err(|err| enrich_trap_init(e, err, model.start_time))?;
+            label = l;
+            open_result(e, model, sim_data)?;
+            // C's bracket up to `externalInputFree`: from here on the file drives the
+            // inputs. Initialization got its one application in `apply_external_input`.
+            #[cfg(feature = "std")]
+            let mut hook = crate::extinput::ExtInputHook::load(&model.inputs, crate::extinput::Slot::Live);
+            #[cfg(feature = "std")]
+            let armed = hook.as_mut().map(crate::extinput::arm);
+            Ok(DriveState::Running {
+                #[cfg(feature = "std")]
+                _armed: armed,
+                #[cfg(feature = "std")]
+                _hook: hook,
+                driver,
+            })
+        })();
+        Ok(Drive {
+            sim_data,
+            lv_time,
+            stats,
+            label,
+            terminated: false,
+            state: state.unwrap_or_else(|err| DriveState::Finished(Err(err))),
+        })
+    }
+
+    /// Integrate for about `budget_ms` of wall-clock; `true` once the run is over,
+    /// successful or not.
+    pub fn advance(&mut self, e: &mut (dyn SimEngine + 'static), model: &SimModel, budget_ms: f64) -> bool {
+        let sim_data = self.sim_data;
+        let DriveState::Running { driver, .. } = &mut self.state else {
+            return true;
+        };
+        let stats = &mut self.stats;
+        let terminated = &mut self.terminated;
+        let step = (|| -> Result<Option<Vec<f64>>> {
+            loop {
+                let advanced = match driver.advance(e, model, budget_ms) {
+                    Ok(a) => a,
+                    // C's `performSimulation` catch.
+                    Err(err) => match is_model_throw(err) && driver.retry_step(e, model)? {
+                        true => continue,
+                        false => {
+                            // C reports the counters of a failed run too.
+                            driver.fill_stats(model, stats);
+                            // C reaches `simulationUpdate` even on a failed step: one
+                            // more evaluation where the integrator stopped, then the line.
+                            if let Some(t) = solver_fail_store::take() {
+                                let mut last = Vec::new();
+                                open_assert_window();
+                                let updated = emit_row(e, &mut last, sim_data, &model.layout, t, model.stop_time);
+                                // C's `fmtEmitStep`, which a throw in the update skips.
+                                if close_assert_window(e, sim_data).and(updated).is_ok() {
+                                    commit_rows(&mut last);
+                                }
+                                omclog::info!(
+                                    omclog::STDOUT,
+                                    false,
+                                    "model terminate | Integrator failed. | Simulation terminated at time {}",
+                                    format_g(t, 6),
+                                );
+                            }
+                            let t = read_f64(e, sim_data + TIME_OFF).unwrap_or(f64::NAN);
+                            return Err(enrich_trap_sim(e, err, t));
+                        }
+                    },
+                };
+                match advanced {
+                    Advance::Done => break,
+                    Advance::Terminated => {
+                        *terminated = true;
+                        break;
+                    }
+                    Advance::Cancelled => return Err(CANCELLED),
+                    Advance::Running => return Ok(None),
+                }
+            }
+            driver.fill_stats(model, stats);
+            let mut rows = driver.take_rows();
+            emit_terminal_row(e, &mut rows, sim_data, &model.layout, driver.terminal_time())?;
+            Ok(Some(rows))
+        })();
+        match step {
+            Ok(None) => false,
+            Ok(Some(rows)) => {
+                self.state = DriveState::Finished(Ok(rows));
+                true
+            }
+            Err(err) => {
+                self.state = DriveState::Finished(Err(err));
+                true
+            }
+        }
+    }
+
+    /// The model called `terminate()`.
+    pub fn terminated(&self) -> bool {
+        self.terminated
+    }
+
+    pub fn cancelled(&self) -> bool {
+        matches!(self.state, DriveState::Finished(Err(err)) if err == CANCELLED)
+    }
+
+    /// What [`drive`] returns, once [`Drive::advance`] said the run is over.
+    pub fn finish(
+        self,
+        e: &mut (dyn SimEngine + 'static),
+        model: &SimModel,
+        bench: bool,
+    ) -> Result<(RunResult, &'static str)> {
+        let Drive {
+            sim_data,
+            lv_time,
+            mut stats,
+            label,
+            state,
+            ..
+        } = self;
+        let layout = &model.layout;
+        let n_reals = layout.n_row_total();
+        let outcome = match state {
+            DriveState::Finished(outcome) => outcome,
+            DriveState::Running { .. } => Err("the simulation is not finished"),
+        };
+        if lv_time.is_some() {
+            omclog::deactivate();
+        }
+        let _ = bench;
+        // Before `outcome?`: a failed run is when the counters matter most.
+        #[cfg(feature = "std")]
+        if bench {
+            eprintln!(
+                "wasm-jit sim [{label}]: {} steps, {} residual evals, {} jacobian evals",
+                stats.steps, stats.res_evals, stats.jac_evals
+            );
+            let counters = e.rt_stats();
+            if counters.iter().any(|&c| c != 0) {
+                let line: Vec<String> = RT_STAT_NAMES
+                    .iter()
+                    .zip(counters.iter())
+                    .map(|(n, c)| format!("{n}={c}"))
+                    .collect();
+                eprintln!("wasm-jit sim [{label}]: {}", line.join(" "));
+            }
+        }
+        let mut rows = match outcome {
+            Ok(rows) => rows,
+            // C's `dataReconciliation(data, threadData, status)` with a non-zero status:
+            // the run failed, so the procedure writes its error report and exits.
+            Err(err) => {
+                report_run_failure(model);
+                stats.method = label;
+                rtclock::accumulate(rtclock::TOTAL);
+                (stats.timers, stats.tcalls) = rtclock::snapshot();
+                stats.systems = e.sys_stats();
+                failed_stats::set(stats);
+                return Err(err);
+            }
+        };
+        stats.method = label;
+
+        // C's `finishSimulation` order: this line, then the caller's LOG_STATS block.
+        let out_names = crate::simflags::with_flags(|f| f.output_vars.clone());
+        if !out_names.is_empty() {
+            let mut last = Vec::new();
+            // A time-only last row is the terminal one, and `SimData` still holds it.
+            if TIME_ONLY_ROWS.load(Ordering::Relaxed) && !rows.is_empty() {
+                capture_full_row(e, &mut last, sim_data, layout)?;
+            }
+            let rows = if last.is_empty() { &rows } else { &last };
+            write_output_vars(e, model, sim_data, rows, n_reals as usize, &out_names)?;
+        }
+        signal_stats(e, &stats);
+
+        // C runs the `-reconcile*` procedures between the solver and `linearize`, and
+        // prints their output after the run's success line — which is where the
+        // caller's capture split puts anything logged past the teardown below.
+        let (recon_log, recon_res) = reconcile(e, model, sim_data);
+        let lin = match recon_res.is_ok() {
+            true => crate::linearize::linearize(e, model, sim_data)?,
+            false => None,
+        };
+        let params = finalize_run(e, model, sim_data)?;
+        if !recon_log.is_empty() {
+            log_line(crate::omclog::STDOUT, crate::omclog::INFO, &recon_log);
+        }
+        recon_res?;
+        crate::parmod::finish();
+        finish_rows(&mut rows);
+        rtclock::accumulate(rtclock::TOTAL);
+        crate::profiling::end_of_run(e);
+        (stats.timers, stats.tcalls) = rtclock::snapshot();
+        stats.systems = e.sys_stats();
+        Ok((
+            RunResult {
+                rows,
+                n_reals,
+                params,
+                stats,
+                lin,
+            },
+            label,
+        ))
+    }
+}
+
+/// What a cancelled run fails with.
+pub const CANCELLED: &str = "simulation cancelled";
 
 /// In-wasm driver: initialize here (so the run initializes like every other
 /// driver, and the host sees the init/simulation boundary), then one call to
@@ -6129,7 +6784,7 @@ fn run_wasm(
     let written = read_i32(e, sim_data + layout.n_out_off)?.max(0) as u32;
     let count = (written.min(n_rows) * n_reals) as usize;
     let mut bytes = vec![0u8; count * 8];
-    e.read_bytes(buf, &mut bytes)?;
+    mem_read(e, buf, &mut bytes)?;
     Ok(bytes
         .chunks_exact(8)
         .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
@@ -6231,7 +6886,7 @@ impl Driver for EulerDriver {
             // Re-select states before the Euler update; a switch reinits the states,
             // so refresh the derivatives it uses (see `DasslDriver`).
             if self.dss.reselect(e, sim_data, model)? {
-                e.call1("functionODE", sim_data)?;
+                e.call_step(StepFn::Ode, sim_data)?;
             }
             // Forward-Euler update of the states, over the next row's own step.
             let target = if next == n_steps { stop } else { grid(next) };
@@ -6253,7 +6908,7 @@ impl Driver for EulerDriver {
     }
 
     fn retry_step(&mut self, e: &mut (dyn SimEngine + 'static), model: &SimModel) -> Result<bool> {
-        let Some(t) = self.retry.undo(e, self.sim_data, &model.layout)? else {
+        let Some(t) = self.retry.undo(e, self.sim_data, &model.layout, true)? else {
             return Ok(false);
         };
         self.rows.truncate(self.retry.rows_mark);
@@ -6305,6 +6960,8 @@ struct ResCtx {
     engine: *mut dyn SimEngine,
     /// CVODE: the time of the last failed right-hand side, NaN before.
     rhs_fail_t: f64,
+    /// CVODE: its steps and failed step attempts at `rhs_fail_t`.
+    rhs_fail_counts: (i64, i64),
     sim_data: u32,
     states_base: u32,
     ders_base: u32,
@@ -6458,6 +7115,9 @@ unsafe fn dassl_rt(
         return 1;
     }
     let ctx = unsafe { &mut *ctx };
+    if ctx.err.is_some() {
+        return 1;
+    }
     let e = unsafe { &mut *ctx.engine };
     let _clock = rtclock::Handover::new(rtclock::SOLVER, rtclock::EVENT);
     let hit_before = stage_hit(e, ctx.err_stage_addr);
@@ -6468,15 +7128,12 @@ unsafe fn dassl_rt(
         write_i32(e, ctx.sim_data + ctx.nls_fail_off, 0)?;
         write_time(e, ctx.sim_data, unsafe { *t })?;
         let y_bytes = unsafe { core::slice::from_raw_parts(y as *const u8, ctx.n_states * 8) };
-        e.write_bytes(ctx.states_base, y_bytes)?;
+        mem_write(e, ctx.states_base, y_bytes)?;
         set_context(e, ctx.ctx_addr, CONTEXT_EVENTS);
-        probe_holding_asserts(e, |e| {
-            e.call1("functionZeroCrossingsEquations", ctx.sim_data)?;
-            e.call2(MODEL_FN_ZC, ctx.sim_data, ctx.sim_data + ctx.zc_probe_off)
-        })?;
+        probe_holding_asserts(e, |e| e.call_roots(ctx.sim_data, ctx.sim_data + ctx.zc_probe_off))?;
         set_context(e, ctx.ctx_addr, CONTEXT_ALGEBRAIC);
         let rval_bytes = unsafe { core::slice::from_raw_parts_mut(rval as *mut u8, ctx.n_zc * 8) };
-        e.read_bytes(ctx.sim_data + ctx.zc_probe_off, rval_bytes)?;
+        mem_read(e, ctx.sim_data + ctx.zc_probe_off, rval_bytes)?;
         Ok(())
     })();
     match run {
@@ -6569,6 +7226,11 @@ unsafe fn dassl_res(
         return;
     }
     let ctx = unsafe { &mut *ctx };
+    // A failed Jacobian has no status return; leave DASKR so the step can be retried.
+    if ctx.err.is_some() {
+        unsafe { *ires = -2 };
+        return;
+    }
     let e = unsafe { &mut *ctx.engine };
     let n = ctx.n_states;
     let _clock = rtclock::Handover::new(rtclock::SOLVER, rtclock::RESIDUALS);
@@ -6577,13 +7239,13 @@ unsafe fn dassl_res(
         write_i32(e, ctx.sim_data + ctx.nls_fail_off, 0)?; // clear before the solve
         write_time(e, ctx.sim_data, unsafe { *t })?;
         let y_bytes = unsafe { core::slice::from_raw_parts(y as *const u8, n * 8) };
-        e.write_bytes(ctx.states_base, y_bytes)?;
+        mem_write(e, ctx.states_base, y_bytes)?;
         set_context(e, ctx.ctx_addr, CONTEXT_ODE);
-        e.call1("functionODE", ctx.sim_data)?;
+        e.call_step(StepFn::Ode, ctx.sim_data)?;
         set_context(e, ctx.ctx_addr, CONTEXT_ALGEBRAIC);
         // delta := yprime - f
         let delta_bytes = unsafe { core::slice::from_raw_parts_mut(delta as *mut u8, n * 8) };
-        e.read_bytes(ctx.ders_base, delta_bytes)?;
+        mem_read(e, ctx.ders_base, delta_bytes)?;
         for i in 0..n {
             unsafe { *delta.add(i) = *yprime.add(i) - *delta.add(i) };
         }
@@ -6872,14 +7534,14 @@ unsafe fn dassl_jac(
                 // model error leaves this colour's columns as they stand, as IDA's does.
                 write_i32(e, ctx.sim_data + ctx.nls_fail_off, 0)?;
                 let y_bytes = unsafe { core::slice::from_raw_parts(y as *const u8, n * 8) };
-                e.write_bytes(ctx.states_base, y_bytes)?;
-                let evaluated = match e.call1("functionODE", ctx.sim_data) {
-                    Ok(()) => true,
+                mem_write(e, ctx.states_base, y_bytes)?;
+                let evaluated = match e.call_step(StepFn::Ode, ctx.sim_data) {
+                    Ok(()) => !e.spatial_history(SpatialHistory::Needed),
                     Err(err) if residual_model_throw(e, err, unsafe { *t }) => false,
                     Err(err) => return Err(err),
                 };
                 if evaluated {
-                    e.read_bytes(ctx.ders_base, &mut ctx.jac_ders)?;
+                    mem_read(e, ctx.ders_base, &mut ctx.jac_ders)?;
                     for row in 0..n {
                         let f = f64::from_le_bytes(ctx.jac_ders[row * 8..row * 8 + 8].try_into().unwrap());
                         ctx.jac_gp[row] = unsafe { *yprime.add(row) } - f;
@@ -6900,11 +7562,14 @@ unsafe fn dassl_jac(
                     let ci = col as usize;
                     unsafe { *y.add(ci) = ctx.jac_ysave[ci] };
                 }
+                if e.spatial_history(SpatialHistory::Needed) {
+                    return Err(ASSERT_ERR);
+                }
             }
             set_context(e, ctx.ctx_addr, CONTEXT_ALGEBRAIC);
             // Restore the base states in SimData.
             let y_bytes = unsafe { core::slice::from_raw_parts(y as *const u8, n * 8) };
-            e.write_bytes(ctx.states_base, y_bytes)?;
+            mem_write(e, ctx.states_base, y_bytes)?;
         }
         // cj·∂G/∂y' = cj·I — the diagonal the ∂G/∂y assembly above does not carry.
         for col in 0..n {
@@ -6995,9 +7660,9 @@ unsafe fn dassl_log_jacobian(
         unsafe { *y.add(col) = yi + del };
         write_i32(e, ctx.sim_data + ctx.nls_fail_off, 0)?;
         let y_bytes = unsafe { core::slice::from_raw_parts(y as *const u8, n * 8) };
-        e.write_bytes(ctx.states_base, y_bytes)?;
-        e.call1("functionODE", ctx.sim_data)?;
-        e.read_bytes(ctx.ders_base, &mut ctx.jac_ders)?;
+        mem_write(e, ctx.states_base, y_bytes)?;
+        e.call_step(StepFn::Ode, ctx.sim_data)?;
+        mem_read(e, ctx.ders_base, &mut ctx.jac_ders)?;
         for row in 0..n {
             let f = f64::from_le_bytes(ctx.jac_ders[row * 8..row * 8 + 8].try_into().unwrap());
             // `base` is G = y' − f.
@@ -7009,7 +7674,7 @@ unsafe fn dassl_log_jacobian(
     }
     set_context(e, ctx.ctx_addr, CONTEXT_ALGEBRAIC);
     let y_bytes = unsafe { core::slice::from_raw_parts(y as *const u8, n * 8) };
-    e.write_bytes(ctx.states_base, y_bytes)?;
+    mem_write(e, ctx.states_base, y_bytes)?;
     for k in 0..n {
         numerical[k * n + k] -= cj;
     }
@@ -7668,6 +8333,7 @@ impl Driver for DasslDriver {
         let mut ctx = ResCtx {
             engine: &mut *e as *mut dyn SimEngine,
             rhs_fail_t: f64::NAN,
+            rhs_fail_counts: (0, 0),
             sim_data,
             states_base,
             ders_base,
@@ -7915,7 +8581,7 @@ impl Driver for DasslDriver {
 
     fn retry_step(&mut self, e: &mut (dyn SimEngine + 'static), model: &SimModel) -> Result<bool> {
         let layout = &model.layout;
-        let Some(t) = self.retry.undo(e, self.sim_data, layout)? else {
+        let Some(t) = self.retry.undo(e, self.sim_data, layout, true)? else {
             return Ok(false);
         };
         self.rows.truncate(self.retry.rows_mark);
@@ -8433,10 +9099,11 @@ impl CvodeState {
         if !cv.set_user_data(ctx as *mut core::ffi::c_void) {
             return Err("##CVODE## CV_MEM_NULL In function CVodeSetUserData: The cvode mem argument was NULL.");
         }
-        cv.set_stop_time(tstop.max(target));
+        let one_step = unsafe { &*(*ctx).layout }.has_spatial_distribution;
+        cv.set_stop_time(if one_step { target } else { tstop.max(target) });
         let stop = {
             let _clock = rtclock::Span::new(rtclock::SOLVER);
-            cv.step(t, target, self.stop_at_target)
+            cv.step_internal(t, target, self.stop_at_target || one_step, one_step)
         };
         y.copy_from_slice(cv.y());
         Ok(match stop {
@@ -8539,7 +9206,7 @@ impl IdaState {
             return Err("##IDA## In function IDASetUserData: The ida_mem argument was NULL.");
         }
         // C's `internalSteps`: a step of its own never passes `target`.
-        let one_step = no_equidistant_grid();
+        let one_step = no_equidistant_grid() || unsafe { &*(*ctx).layout }.has_spatial_distribution;
         ida.set_stop_time(if one_step { target } else { tstop.max(target) });
         let stop = {
             let _clock = rtclock::Span::new(rtclock::SOLVER);
@@ -8651,6 +9318,9 @@ struct SolverCore {
     /// The model's ODE Jacobian sparsity+coloring, for the solvers that difference
     /// it themselves rather than through a `ResCtx` the integrator owns.
     jac_a: Option<JacAInfo>,
+    /// Record the settled relation state at accepted points; C does it in a
+    /// simulation, never in an FMU.
+    settle_relations: bool,
 }
 
 /// C's `numEventLimit`: the longest run in [`crate::CHATTER_LIMITS`].
@@ -8692,7 +9362,7 @@ impl openmodelica_solvers::Ode for EngineOde<'_> {
             bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
         }
         self.e.write_bytes(self.states_base, &bytes)?;
-        self.e.call1("functionODE", self.sim_data)?;
+        self.e.call_step(StepFn::Ode, self.sim_data)?;
         self.calls += 1;
         self.e.read_bytes(self.ders_base, &mut bytes)?;
         for (i, v) in f.iter_mut().enumerate() {
@@ -8714,8 +9384,7 @@ impl openmodelica_solvers::Ode for EngineOde<'_> {
         let run = (|| -> Result<()> {
             write_time(self.e, self.sim_data, t)?;
             write_f64s(self.e, self.states_base, y)?;
-            self.e.call1("functionZeroCrossingsEquations", self.sim_data)?;
-            self.e.call2(MODEL_FN_ZC, self.sim_data, self.sim_data + self.zc_off)?;
+            self.e.call_roots(self.sim_data, self.sim_data + self.zc_off)?;
             let mut bytes = vec![0u8; zc.len() * 8];
             self.e.read_bytes(self.sim_data + self.zc_off, &mut bytes)?;
             for (i, v) in zc.iter_mut().enumerate() {
@@ -8742,21 +9411,27 @@ impl openmodelica_solvers::Ode for EngineOde<'_> {
         write_i32(self.e, self.sim_data + layout.rel_fresh_off, 0)?;
         eval_continuous(self.e, self.sim_data, layout)?;
         self.calls += 1;
-        store_operators(self.e, self.sim_data, layout)?;
+        if layout.has_spatial_distribution {
+            self.e.call1_if_present("functionStoreDelayed", self.sim_data)?;
+        } else {
+            store_operators(self.e, self.sim_data, layout)?;
+        }
         for (i, v) in f.iter_mut().enumerate() {
             *v = read_f64(self.e, self.ders_base + 8 * i as u32)?;
         }
         // The point's own evaluation decides its NLS verdict, not the crossings'.
         let nls_fail = read_i32(self.e, self.sim_data + self.nls_fail_off)?;
         set_context_events(self.e, self.ctx_addr);
-        let run = self.e.call2(MODEL_FN_ZC, self.sim_data, self.sim_data + self.zc_off);
+        let run = self.e.call_zc(self.sim_data, self.sim_data + self.zc_off);
         set_context_algebraic(self.e, self.ctx_addr);
         run?;
         write_i32(self.e, self.sim_data + self.nls_fail_off, nls_fail)?;
         for (i, v) in zc.iter_mut().enumerate() {
             *v = read_f64(self.e, self.sim_data + self.zc_off + 8 * i as u32)?;
         }
-        at.set(t);
+        if !layout.has_spatial_distribution {
+            at.set(t);
+        }
         Ok(true)
     }
 
@@ -9144,6 +9819,7 @@ impl SolverCore {
             time_event: f64::INFINITY,
             step_horizon: f64::INFINITY,
             jac_a: model.jac_a.clone(),
+            settle_relations: true,
         })
     }
 
@@ -9204,16 +9880,20 @@ impl SolverCore {
     fn event_update_here(
         &mut self,
         e: &mut (dyn SimEngine + 'static),
+        samples: &mut Samples,
         sim_data: u32,
         layout: &SimLayout,
         ctx: *mut ResCtx,
         time: f64,
     ) -> Result<EventUpdate> {
-        if !self.dae {
-            return event_update(e, sim_data, layout, None, time);
-        }
-        let mut dae = |e: &mut dyn SimEngine| self.dae_restart(e, ctx);
-        event_update_dae(e, sim_data, layout, None, time, Some(&mut dae))
+        let up = if !self.dae {
+            event_update(e, sim_data, layout, None, time)?
+        } else {
+            let mut dae = |e: &mut dyn SimEngine| self.dae_restart(e, ctx);
+            event_update_dae(e, sim_data, layout, None, time, Some(&mut dae))?
+        };
+        samples.event_handled(time);
+        Ok(up)
     }
 
     /// The same for a time event, which C also ends in `updateDiscreteSystem`.
@@ -9398,7 +10078,7 @@ impl SolverCore {
         if self.dae {
             return Ok(());
         }
-        e.call1("functionODE", self.sim_data)?;
+        e.call_step(StepFn::Ode, self.sim_data)?;
         for i in 0..self.n_states {
             self.yp[i] = read_f64(e, self.ders_base + (i as u32) * 8)?;
         }
@@ -9434,16 +10114,12 @@ impl SolverCore {
     /// the states move (the model computes `y'`); in DAE mode `y'` and the algebraic
     /// unknowns are solver results too.
     fn write_states(&self, e: &mut dyn SimEngine) -> Result<()> {
-        for i in 0..self.n_states {
-            write_f64(e, self.states_base + (i as u32) * 8, self.y[i])?;
-        }
+        write_f64s(e, self.states_base, &self.y[..self.n_states])?;
         for (k, &off) in self.dae_alg_offs.iter().enumerate() {
             write_f64(e, self.sim_data + off, self.y[self.n_states + k])?;
         }
         if self.dae {
-            for i in 0..self.n_states {
-                write_f64(e, self.ders_base + (i as u32) * 8, self.yp[i])?;
-            }
+            write_f64s(e, self.ders_base, &self.yp[..self.n_states])?;
         }
         Ok(())
     }
@@ -9455,6 +10131,7 @@ impl SolverCore {
         ResCtx {
             engine: e as *mut dyn SimEngine,
             rhs_fail_t: f64::NAN,
+            rhs_fail_counts: (0, 0),
             sim_data: self.sim_data,
             states_base: self.states_base,
             ders_base: self.ders_base,
@@ -9516,6 +10193,7 @@ impl SolverCore {
     /// the four outcomes.
     fn solve_toward(&mut self, target: f64, ctx: &mut ResCtx, deadline: f64, did_step: &mut bool) -> Result<Solved> {
         let sim_data = self.sim_data;
+        let spatial = unsafe { &*ctx.layout }.has_spatial_distribution;
         loop {
             // Yield inside the work-quota loop too, so a stuck stiff interval is
             // interruptible; resume re-enters with the same target.
@@ -9527,7 +10205,11 @@ impl SolverCore {
                 return Ok(Solved::Cancelled);
             }
             let outside_window = suspend_assert_window();
-            let tstop = self.time_event;
+            let tstop = if spatial {
+                target.min(self.time_event)
+            } else {
+                self.time_event
+            };
             let again = match &mut self.solver {
                 Solver::Daskr(d) => d.step(&mut self.t, &mut self.y, &mut self.yp, target, tstop, self.step_horizon),
                 #[cfg(sundials)]
@@ -9590,6 +10272,11 @@ impl SolverCore {
             *did_step = true;
             publish_steps(|| self.steps_taken());
             // A wasm error in a callback outranks whatever the solver reported.
+            if spatial && unsafe { &mut *ctx.engine }.spatial_history(SpatialHistory::Needed) {
+                let e = unsafe { &mut *ctx.engine };
+                mark_stage_hit(e, ctx.err_stage_addr);
+                return Err(ASSERT_ERR);
+            }
             let err = ctx.err.take();
             if let Progress::RootThrew = again {
                 return Ok(Solved::RootThrew(err.unwrap_or(ASSERT_ERR)));
@@ -9603,7 +10290,16 @@ impl SolverCore {
                 // An internal step below the target: only `-noEquidistantTimeGrid`
                 // makes it an output point, so otherwise integrate on, as C's
                 // `dassl_step` loop does while IDID == 1.
-                Progress::Stepped if !no_equidistant_grid() => continue,
+                Progress::Stepped if !no_equidistant_grid() => {
+                    if spatial && self.solver_root_finding() {
+                        let e = unsafe { &mut *ctx.engine };
+                        self.write_states(e)?;
+                        write_time(e, sim_data, self.t)?;
+                        let layout = unsafe { &*ctx.layout };
+                        store_spatial(e, sim_data, layout)?;
+                    }
+                    continue;
+                }
                 // C integrates the model's own state array, so the point the solver
                 // gave up at is what `drive`'s tail evaluates.
                 Progress::Failed(err) => {
@@ -9710,7 +10406,14 @@ impl SolverCore {
     /// `simulationUpdate` still evaluates at the root. For the two that bisect here,
     /// `findRoot` has already pulled that evaluation back to the bracket's left end.
     fn solver_root_finding(&self) -> bool {
-        !matches!(self.solver, Solver::Fixed(_))
+        match &self.solver {
+            #[cfg(sundials)]
+            Solver::Cvode(c) => c.n_roots > 0,
+            #[cfg(sundials)]
+            Solver::Ida(s) => s.n_roots > 0,
+            Solver::Fixed(_) => false,
+            _ => true,
+        }
     }
 
     /// C's `time_left`/`states_left`, or `None` for a solver that roots without
@@ -9750,9 +10453,11 @@ impl SolverCore {
         e: &mut (dyn SimEngine + 'static),
         model: &SimModel,
         ctx: &mut ResCtx,
+        samp: &mut Samples,
         sync: &mut crate::sync::Sync,
         mut rows: Option<&mut Vec<f64>>,
         flips: &[usize],
+        left_limit_written: bool,
     ) -> Result<bool> {
         let layout = &model.layout;
         let sim_data = self.sim_data;
@@ -9763,11 +10468,12 @@ impl SolverCore {
         self.note_chatter(model, flips[0])?;
         if let Some(r) = rows.as_deref_mut()
             && !no_event_emit()
+            && !left_limit_written
         {
             capture_pre(e, r, sim_data, layout, t)?;
         }
-        self.event_update_here(e, sim_data, layout, ctx as *mut ResCtx, t)?;
-        save_zero_crossings_after_event(e, sim_data, layout)?;
+        self.event_update_here(e, samp, sim_data, layout, ctx as *mut ResCtx, t)?;
+        save_zero_crossings_after_event(e, sim_data, layout, self.settle_relations)?;
         if let Some(r) = rows.as_deref_mut() {
             if emit_post_event_row(model, t) {
                 capture_row(e, r, sim_data, layout)?;
@@ -9966,7 +10672,7 @@ impl SolverCore {
                         eval_continuous(e, sim_data, layout)?;
                     }
                     store_operators(e, sim_data, layout)?;
-                    let flips = save_zero_crossings(e, sim_data, layout)?;
+                    let flips = save_zero_crossings(e, sim_data, layout, self.settle_relations)?;
                     if !flips.is_empty() {
                         *did_step = true;
                         event_step = true;
@@ -9974,7 +10680,7 @@ impl SolverCore {
                             log_state_event(self.t, &flips, model);
                             return Ok(Step::Event { time: self.t });
                         }
-                        if self.handle_zc_flips(e, model, ctx, sync, rows.as_deref_mut(), &flips)? {
+                        if self.handle_zc_flips(e, model, ctx, samp, sync, rows.as_deref_mut(), &flips, false)? {
                             return Ok(Step::Terminated);
                         }
                     }
@@ -10003,7 +10709,7 @@ impl SolverCore {
                     // `simulationUpdate`); a fixed-step method's `findRoot` tail does not.
                     // CS stores there instead, as `fmi2DoStep`'s completed step does.
                     let bisected = left.is_some() && !self.solver_root_finding();
-                    if self.solver_root_finding() || rows.is_none() {
+                    if (self.solver_root_finding() || rows.is_none()) && !layout.has_spatial_distribution {
                         store_operators_at(e, sim_data, layout, troot)?;
                     }
                     // C's `simulationUpdate` at the root: `updateContinuousSystem`,
@@ -10013,7 +10719,8 @@ impl SolverCore {
                     let roots = if left.is_none() {
                         eval_pre(e, sim_data, layout, troot)?;
                         eval_zc_equations(e, sim_data, layout)?;
-                        save_zero_crossings(e, sim_data, layout)?
+                        // The exact relation rule needs operands from the full evaluation.
+                        save_zero_crossings(e, sim_data, layout, self.settle_relations && !layout.has_when)?
                     } else {
                         self.roots_nonzero()
                     };
@@ -10042,14 +10749,17 @@ impl SolverCore {
                         }
                     }
                     if left.is_some() {
-                        let _ = save_zero_crossings(e, sim_data, layout)?;
+                        let _ = save_zero_crossings(e, sim_data, layout, self.settle_relations && !layout.has_when)?;
                     }
                     if defers(troot) {
                         write_time(e, sim_data, troot)?;
                         return Ok(Step::Event { time: troot });
                     }
-                    self.event_update_here(e, sim_data, layout, ctx, troot)?;
-                    save_zero_crossings_after_event(e, sim_data, layout)?;
+                    if layout.has_spatial_distribution {
+                        store_operators_at(e, sim_data, layout, troot)?;
+                    }
+                    self.event_update_here(e, samp, sim_data, layout, ctx, troot)?;
+                    save_zero_crossings_after_event(e, sim_data, layout, self.settle_relations)?;
                     if let Some(r) = rows.as_deref_mut() {
                         if emit_post_event_row(model, troot) {
                             capture_row(e, r, sim_data, layout)?;
@@ -10128,7 +10838,7 @@ impl SolverCore {
                 if !accepted {
                     store_operators_at(e, sim_data, layout, te)?;
                 }
-                let flips = save_zero_crossings(e, sim_data, layout)?;
+                let flips = save_zero_crossings(e, sim_data, layout, self.settle_relations)?;
                 log_roots(&flips, model);
                 if defers(te) {
                     self.t = te;
@@ -10149,7 +10859,7 @@ impl SolverCore {
                 {
                     emit_row(e, r, sim_data, layout, te, model.stop_time)?;
                 }
-                save_zero_crossings_after_event(e, sim_data, layout)?;
+                save_zero_crossings_after_event(e, sim_data, layout, self.settle_relations)?;
                 store_operators(e, sim_data, layout)?;
                 omclog::close(omclog::EVENTS);
                 if terminated(e, sim_data, layout)? {
@@ -10182,23 +10892,30 @@ impl SolverCore {
                 None => {}
             }
             if target >= tout - eps {
-                // C stores after the accepted point's evaluation and before the row is
-                // written, so the row reports the operator's pre-store outputs — an
-                // input-side output extrapolated from the just-stored value would close
-                // the algebraic loop the extrapolation exists to avoid. `rows` is Some
-                // exactly when the caller writes that row and stores after it.
+                // Preserve the outputs evaluated before committing the accepted point.
+                // With rows, the caller commits after writing that row.
                 if rows.is_none() {
+                    let spatial = layout.has_spatial_distribution;
                     if ctx.accepted_at.get() != self.t {
-                        store_operators_at(e, sim_data, layout, self.t)?;
+                        if spatial {
+                            write_time(e, sim_data, self.t)?;
+                            eval_continuous(e, sim_data, layout)?;
+                            e.call1_if_present("functionStoreDelayed", sim_data)?;
+                        } else {
+                            store_operators_at(e, sim_data, layout, self.t)?;
+                        }
                     }
                     // `fmi2DoStep`'s own detection: the only one an FMU without
                     // root finding has, and it lands on the communication point.
-                    let flips = save_zero_crossings(e, sim_data, layout)?;
+                    let flips = save_zero_crossings(e, sim_data, layout, self.settle_relations)?;
+                    if spatial {
+                        commit_spatial(e, sim_data)?;
+                    }
                     if !flips.is_empty() {
                         if defers(self.t) {
                             return Ok(Step::Event { time: self.t });
                         }
-                        if self.handle_zc_flips(e, model, ctx, sync, None, &flips)? {
+                        if self.handle_zc_flips(e, model, ctx, samp, sync, None, &flips, false)? {
                             return Ok(Step::Terminated);
                         }
                     }
@@ -10377,6 +11094,7 @@ impl CsDriver {
         };
         let gbode = alloc_gbode(e, model, method)?;
         let mut core = SolverCore::new(&*e, model, sim_data, t, method, gbode)?;
+        core.settle_relations = false;
         core.fmi_cs_solver_setup();
         if core.n_states > 0 {
             core.read_states(e)?;
@@ -10444,7 +11162,7 @@ impl CsDriver {
         let out = match self.attempt(e, model, t_target, defer, dss) {
             // C's `performSimulation` catch: back to the accepted point, half the
             // interval, then the rest; the rest failing leaves the master at half way.
-            Err(err) if is_model_throw(err) => match self.retry.undo(e, sim_data, layout)? {
+            Err(err) if is_model_throw(err) => match self.retry.undo(e, sim_data, layout, false)? {
                 None => return Err(err),
                 Some(t0) => {
                     self.resync(e, layout, t0)?;
@@ -10453,7 +11171,7 @@ impl CsDriver {
                             self.retry.store(e, sim_data, layout)?;
                             match self.attempt(e, model, t_target, defer, dss) {
                                 Err(err) if is_model_throw(err) => {
-                                    let Some(t1) = self.retry.undo(e, sim_data, layout)? else {
+                                    let Some(t1) = self.retry.undo(e, sim_data, layout, false)? else {
                                         return Err(err);
                                     };
                                     self.resync(e, layout, t1)?;
@@ -10494,18 +11212,49 @@ impl CsDriver {
         defer: CsDefer,
         dss: &mut StateSelection,
     ) -> Result<CsStep> {
-        self.retry.open(e, &mut Vec::new());
-        open_assert_window();
-        let out = self.step(e, model, t_target, defer, dss);
-        if matches!(out, Ok(CsStep::Event { .. })) {
-            rethrow_store::note_event();
+        let sim_data = self.core.sim_data;
+        let layout = &model.layout;
+        let mut target = t_target;
+        loop {
+            let schedule = layout.has_spatial_distribution.then(|| self.schedule_words());
+            self.retry.tried = None;
+            self.retry.open(e, &mut Vec::new());
+            open_assert_window();
+            let partial_defer = if target < t_target && defer == CsDefer::AtTarget {
+                CsDefer::None
+            } else {
+                defer
+            };
+            let out = self.step(e, model, target, partial_defer, dss).and_then(|out| {
+                if matches!(out, CsStep::Event { .. }) {
+                    if layout.has_spatial_distribution {
+                        store_operators_at(e, sim_data, layout, self.core.t)?;
+                    }
+                    note_event();
+                }
+                Ok(out)
+            });
+            let settled = close_assert_window(e, sim_data);
+            let caught = self.retry.close(e);
+            match out.and_then(|out| settled.and(caught).map(|_| out)) {
+                Err(err) if is_model_throw(err) && e.spatial_history(SpatialHistory::Needed) => {
+                    self.retry.tried = Some(target - self.retry.time);
+                    let Some(t0) = self.retry.undo(e, sim_data, layout, self.core.settle_relations)? else {
+                        return Err(err);
+                    };
+                    if let Some(schedule) = &schedule {
+                        self.set_schedule_words(schedule);
+                    }
+                    self.resync(e, layout, t0)?;
+                    target = t0 + 0.5 * (target - t0);
+                }
+                Ok(CsStep::Reached) if target < t_target => {
+                    self.retry.store(e, sim_data, layout)?;
+                    target = t_target;
+                }
+                out => return out,
+            }
         }
-        let settled = close_assert_window(e, self.core.sim_data);
-        let caught = self.retry.close(e);
-        let out = out?;
-        settled?;
-        caught?;
-        Ok(out)
     }
 
     fn step(
@@ -10552,7 +11301,7 @@ impl CsDriver {
                 }
                 let mut troot = None;
                 if layout.n_zc > 0 && subtarget - self.core.t > eps {
-                    update_zero_crossings(e, sim_data, layout, subtarget, &mut scratch, false)?;
+                    update_zero_crossings(e, sim_data, layout, subtarget, &mut scratch, false, false)?;
                     if zc_crossed(&self.zc0, &scratch) {
                         troot = Some(locate_zc_root(
                             e,
@@ -10568,7 +11317,7 @@ impl CsDriver {
                 if let Some((tleft, tr)) = troot {
                     eval_event_left(e, sim_data, layout, sim_data + layout.real_off, tleft, &[], true)?;
                     // The bisection left `SimData` at its last trial point.
-                    update_zero_crossings(e, sim_data, layout, tr, &mut scratch, false)?;
+                    update_zero_crossings(e, sim_data, layout, tr, &mut scratch, false, false)?;
                     self.core.t = tr;
                     let crossed = zc_crossed_idx(&self.zc0, &scratch);
                     log_state_event(tr, &crossed, model);
@@ -10665,12 +11414,12 @@ impl CsDriver {
         match layout.compiled_dae_mode {
             true => eval_continuous(e, sim_data, layout)?,
             false => {
-                e.call1("functionODE", sim_data)?;
+                e.call_step(StepFn::Ode, sim_data)?;
                 e.call1_if_present("functionAlgebraics", sim_data)?;
             }
         }
         if dss.reselect(e, sim_data, model)? {
-            e.call1("functionODE", sim_data)?;
+            e.call_step(StepFn::Ode, sim_data)?;
             self.core.read_states(e)?;
             self.core.restart()?;
         }
@@ -10729,7 +11478,7 @@ impl CsDriver {
         if tc.is_finite() {
             up.next_event_time = Some(up.next_event_time.map_or(tc, |n: f64| n.min(tc)));
         }
-        save_zero_crossings_after_event(e, sim_data, layout)?;
+        save_zero_crossings_after_event(e, sim_data, layout, false)?;
         store_operators(e, sim_data, layout)?;
         if self.core.n_states == 0 && layout.n_zc > 0 {
             read_zero_crossings(e, sim_data, layout, &mut self.zc0)?;
@@ -10740,6 +11489,9 @@ impl CsDriver {
         } else {
             MasterEvent::State
         });
+        if layout.has_spatial_distribution {
+            self.retry.store(e, sim_data, layout)?;
+        }
         Ok(up)
     }
 
@@ -10776,7 +11528,7 @@ impl CsDriver {
         if self.fixed_h.is_none() || self.core.n_states == 0 {
             return Ok(());
         }
-        e.call1("functionODE", self.core.sim_data)?;
+        e.call_step(StepFn::Ode, self.core.sim_data)?;
         self.core.read_states(e)
     }
 
@@ -11058,7 +11810,7 @@ impl Driver for EventsDriver {
                     let mut troot = None;
                     if layout.n_zc > 0 && subtarget - self.core.t > eps {
                         evaluated = subtarget >= tout - eps;
-                        update_zero_crossings(e, sim_data, layout, subtarget, &mut scratch, evaluated)?;
+                        update_zero_crossings(e, sim_data, layout, subtarget, &mut scratch, evaluated, true)?;
                         if zc_crossed(&zc0, &scratch) {
                             troot = Some(locate_zc_root(
                                 e,
@@ -11074,7 +11826,7 @@ impl Driver for EventsDriver {
                     if let Some((tleft, tr)) = troot {
                         supersede(e, &mut evaluated);
                         // The bisection left `SimData` at its last trial point.
-                        update_zero_crossings(e, sim_data, layout, tr, &mut scratch, false)?;
+                        update_zero_crossings(e, sim_data, layout, tr, &mut scratch, false, false)?;
                         let crossed = zc_crossed_idx(&zc0, &scratch);
                         log_state_event(tr, &crossed, model);
                         self.core.t = tr;
@@ -11108,8 +11860,7 @@ impl Driver for EventsDriver {
                         // C's "add event to spatialDistribution": the post-event
                         // input jump becomes a discontinuity in the profile.
                         store_operators(e, sim_data, layout)?;
-                        read_zero_crossings(e, sim_data, layout, &mut zc0)?;
-                        save_zc_pre(e, sim_data, layout)?;
+                        read_zero_crossings_after_event(e, sim_data, layout, &mut zc0)?;
                         omclog::close(omclog::EVENTS);
                         if tout - tr < GRID_SKIP_EPS {
                             grid_covered = true;
@@ -11145,8 +11896,7 @@ impl Driver for EventsDriver {
                             }
                             store_operators(e, sim_data, layout)?;
                             if layout.n_zc > 0 {
-                                read_zero_crossings(e, sim_data, layout, &mut zc0)?;
-                                save_zc_pre(e, sim_data, layout)?;
+                                read_zero_crossings_after_event(e, sim_data, layout, &mut zc0)?;
                             }
                             if tout - subtarget < GRID_SKIP_EPS {
                                 grid_covered = true;
@@ -11181,8 +11931,7 @@ impl Driver for EventsDriver {
                         self.core.t = te;
                         store_operators(e, sim_data, layout)?;
                         if layout.n_zc > 0 {
-                            read_zero_crossings(e, sim_data, layout, &mut zc0)?;
-                            save_zc_pre(e, sim_data, layout)?;
+                            read_zero_crossings_after_event(e, sim_data, layout, &mut zc0)?;
                         }
                         omclog::close(omclog::EVENTS);
                         if tout - te < GRID_SKIP_EPS {
@@ -11307,28 +12056,37 @@ impl Driver for EventsDriver {
             }
             // Row's inner loop done; the rest is bounded — next yield is a clean boundary.
             self.mid_row = false;
-            self.reached = if self.grid_covered { self.core.t } else { tout };
+            // C's `currentTime`: CVODE and IDA can stop on their stop time after `tout`.
+            let t_row = tout.max(self.core.t);
+            self.reached = if self.grid_covered { self.core.t } else { t_row };
             if !self.grid_covered {
                 write_i32(e, sim_data + layout.rel_fresh_off, 0)?;
                 did_step = true;
                 // The solver's own event check already ran this point's
                 // `updateContinuousSystem`, stores included.
-                let accepted = ctx.accepted_at.replace(f64::NAN) == tout && self.core.t == tout;
+                let accepted = ctx.accepted_at.replace(f64::NAN) == t_row && self.core.t == t_row;
                 let emitted = if accepted {
-                    emit_row_evaluated(e, &mut self.rows, sim_data, layout, tout, model.stop_time)
+                    emit_row_evaluated(e, &mut self.rows, sim_data, layout, t_row, model.stop_time)
                 } else {
-                    emit_row(e, &mut self.rows, sim_data, layout, tout, model.stop_time)
+                    emit_row(e, &mut self.rows, sim_data, layout, t_row, model.stop_time)
                 };
                 close_assert_window(e, sim_data).and(emitted)?;
                 // The row's evaluation is this point's `updateContinuousSystem`.
                 if !accepted {
                     store_operators(e, sim_data, layout)?;
                 }
-                let flips = save_zero_crossings(e, sim_data, layout)?;
+                let flips = save_zero_crossings(e, sim_data, layout, self.core.settle_relations)?;
                 if !flips.is_empty()
-                    && self
-                        .core
-                        .handle_zc_flips(e, model, &mut ctx, &mut self.sync, Some(&mut self.rows), &flips)?
+                    && self.core.handle_zc_flips(
+                        e,
+                        model,
+                        &mut ctx,
+                        &mut self.samp,
+                        &mut self.sync,
+                        Some(&mut self.rows),
+                        &flips,
+                        true,
+                    )?
                 {
                     break Advance::Terminated;
                 }
@@ -11340,7 +12098,7 @@ impl Driver for EventsDriver {
             }
             // Re-select states at the accepted output point (see `DasslDriver`).
             if self.dss.reselect(e, sim_data, model)? {
-                e.call1("functionODE", sim_data)?;
+                e.call_step(StepFn::Ode, sim_data)?;
                 self.core.read_states(e)?;
                 self.core.restart()?;
             }
@@ -11359,7 +12117,10 @@ impl Driver for EventsDriver {
 
     fn retry_step(&mut self, e: &mut (dyn SimEngine + 'static), model: &SimModel) -> Result<bool> {
         let layout = &model.layout;
-        let Some(t) = self.retry.undo(e, self.core.sim_data, layout)? else {
+        let Some(t) = self
+            .retry
+            .undo(e, self.core.sim_data, layout, self.core.settle_relations)?
+        else {
             return Ok(false);
         };
         self.rows.truncate(self.retry.rows_mark);
@@ -11401,11 +12162,21 @@ impl Driver for EventsDriver {
 // The callbacks reach wasm through the same [`ResCtx`] the DASSL ones use, but
 // receive it as CVODE's `user_data` rather than through the `RES_CTX` global.
 
+/// Whether CVODE reduced the step after the failure counted in `then`
+/// (`(steps, failed step attempts)`) without taking a step since.
+#[cfg(sundials)]
+fn repeated_rhs_failure(now: (i64, i64), then: (i64, i64)) -> bool {
+    now.0 == then.0 && now.1 > then.1
+}
+
 /// `CVRhsFn`: `ydot := f(t, y)` by [`cvode_eval`]. A wasm trap is unrecoverable
 /// (-1); a model error or a non-converging nonlinear system is recoverable (+1),
 /// which makes CVODE retry from a smaller step, as `dassl_res` does, unless it
-/// fails again at the same time: a shorter step no longer moves the point, as
-/// with DASKR's minimum step size.
+/// fails again at the same time after CVODE reduced the step, without a step in
+/// between: a shorter step no longer moves the point, as with DASKR's minimum
+/// step size. Within one step attempt the Newton solver retries at the same time
+/// with a new Jacobian, and a stop time can make a later step end at the same
+/// time again; neither counts.
 #[cfg(sundials)]
 unsafe extern "C" fn cvode_rhs(
     t: f64,
@@ -11426,7 +12197,13 @@ unsafe extern "C" fn cvode_rhs(
                     .copy_from_slice(&s.f);
                 0
             }
-            _ if failed > 0 && (t - ctx.rhs_fail_t).abs() <= 4.0 * f64::EPSILON * t.abs() => {
+            _ if failed > 0
+                && repeated_rhs_failure(
+                    crate::sundials::cvode_steps_and_solve_fails(ctx.ida.mem),
+                    ctx.rhs_fail_counts,
+                )
+                && (t - ctx.rhs_fail_t).abs() <= 4.0 * f64::EPSILON * t.abs() =>
+            {
                 omclog::warning(
                     omclog::STDOUT,
                     false,
@@ -11436,6 +12213,7 @@ unsafe extern "C" fn cvode_rhs(
             }
             _ => {
                 ctx.rhs_fail_t = t;
+                ctx.rhs_fail_counts = crate::sundials::cvode_steps_and_solve_fails(ctx.ida.mem);
                 failed
             }
         },
@@ -11482,11 +12260,11 @@ unsafe fn cvode_eval(ctx: &mut ResCtx, t: f64, y: *const f64, out: *mut f64) -> 
     let n = ctx.n_states;
     write_i32(e, ctx.sim_data + ctx.nls_fail_off, 0)?;
     write_time(e, ctx.sim_data, t)?;
-    e.write_bytes(ctx.states_base, unsafe {
+    mem_write(e, ctx.states_base, unsafe {
         core::slice::from_raw_parts(y as *const u8, n * 8)
     })?;
-    e.call1("functionODE", ctx.sim_data)?;
-    e.read_bytes(ctx.ders_base, unsafe {
+    e.call_step(StepFn::Ode, ctx.sim_data)?;
+    mem_read(e, ctx.ders_base, unsafe {
         core::slice::from_raw_parts_mut(out as *mut u8, n * 8)
     })
 }
@@ -11606,14 +12384,14 @@ unsafe fn eval_roots(ctx: &mut ResCtx, t: f64, y: *const f64, yp: *const f64, go
     probe_holding_asserts(e, |e| {
         if dae {
             e.call2(MODEL_FN_DAE, ctx.sim_data, eval_stage::ZEROCROSS)?;
+            e.call_zc(ctx.sim_data, ctx.sim_data + ctx.zc_probe_off)
         } else {
-            e.call1("functionZeroCrossingsEquations", ctx.sim_data)?;
+            e.call_roots(ctx.sim_data, ctx.sim_data + ctx.zc_probe_off)
         }
-        e.call2(MODEL_FN_ZC, ctx.sim_data, ctx.sim_data + ctx.zc_probe_off)
     })?;
     set_context(e, ctx.ctx_addr, CONTEXT_ALGEBRAIC);
     let out = unsafe { core::slice::from_raw_parts_mut(gout as *mut u8, ctx.n_zc * 8) };
-    e.read_bytes(ctx.sim_data + ctx.zc_probe_off, out)
+    mem_read(e, ctx.sim_data + ctx.zc_probe_off, out)
 }
 
 /// `CVRootFn`.
@@ -11795,6 +12573,7 @@ impl Driver for CvodeDriver {
         let mut ctx = ResCtx {
             engine: &mut *e as *mut dyn SimEngine,
             rhs_fail_t: f64::NAN,
+            rhs_fail_counts: (0, 0),
             sim_data,
             states_base,
             ders_base: self.ders_base,
@@ -11886,7 +12665,14 @@ impl Driver for CvodeDriver {
                     self.retry.close(e)?;
                     continue;
                 }
-                crate::sundials::Stop::Failed(flag) => return Err(sundials_step_failed("CVODE", flag, self.t)),
+                crate::sundials::Stop::Failed(flag) => {
+                    // C integrates the model's own state array, so the last accepted
+                    // point is what `drive`'s tail evaluates.
+                    for (i, v) in cv.y().iter().enumerate() {
+                        write_f64(e, states_base + (i as u32) * 8, *v)?;
+                    }
+                    return Err(sundials_step_failed("CVODE", flag, self.t));
+                }
             }
             self.work_retries = 0;
             for (i, v) in cv.y().iter().enumerate() {
@@ -11904,7 +12690,7 @@ impl Driver for CvodeDriver {
             // A state-set switch changes the meaning of the state vector, so
             // re-read it and restart CVODE (see `DasslDriver`).
             if self.dss.reselect(e, sim_data, model)? {
-                e.call1("functionODE", sim_data)?;
+                e.call_step(StepFn::Ode, sim_data)?;
                 for i in 0..n_states {
                     cv.y_mut()[i] = read_f64(e, states_base + (i as u32) * 8)?;
                 }
@@ -11921,7 +12707,7 @@ impl Driver for CvodeDriver {
     }
 
     fn retry_step(&mut self, e: &mut (dyn SimEngine + 'static), model: &SimModel) -> Result<bool> {
-        let Some(t) = self.retry.undo(e, self.sim_data, &model.layout)? else {
+        let Some(t) = self.retry.undo(e, self.sim_data, &model.layout, true)? else {
             return Ok(false);
         };
         self.rows.truncate(self.retry.rows_mark);
@@ -12332,10 +13118,10 @@ unsafe fn ida_push_unknowns(ctx: &mut ResCtx, y: *const f64, yp: *const f64) -> 
     let e = unsafe { &mut *ctx.engine };
     let n_states = dae.map_or(ctx.n_states, |d| d.n_states);
     let states = unsafe { core::slice::from_raw_parts(y as *const u8, n_states * 8) };
-    e.write_bytes(ctx.states_base, states)?;
+    mem_write(e, ctx.states_base, states)?;
     if let Some(d) = dae {
         let ders = unsafe { core::slice::from_raw_parts(yp as *const u8, d.n_states * 8) };
-        e.write_bytes(ctx.ders_base, ders)?;
+        mem_write(e, ctx.ders_base, ders)?;
         for (k, &off) in d.alg_offs.iter().enumerate() {
             write_f64(e, ctx.sim_data + off, unsafe { *y.add(d.n_states + k) })?;
         }
@@ -12364,12 +13150,12 @@ unsafe fn ida_residual(ctx: &mut ResCtx, t: f64, y: *const f64, yp: *const f64, 
     if let Some(d) = unsafe { ctx.ida.dae.as_ref() } {
         e.call2(MODEL_FN_DAE, ctx.sim_data, eval_stage::DYNAMIC)?;
         let out_bytes = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, d.n * 8) };
-        return e.read_bytes(ctx.sim_data + d.res_off, out_bytes);
+        return mem_read(e, ctx.sim_data + d.res_off, out_bytes);
     }
     let n = ctx.n_states;
-    e.call1("functionODE", ctx.sim_data)?;
+    e.call_step(StepFn::Ode, ctx.sim_data)?;
     let out_bytes = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, n * 8) };
-    e.read_bytes(ctx.ders_base, out_bytes)?;
+    mem_read(e, ctx.ders_base, out_bytes)?;
     for i in 0..n {
         unsafe { *out.add(i) -= *yp.add(i) };
     }
@@ -12767,6 +13553,7 @@ impl Driver for IdaDriver {
         let mut ctx = ResCtx {
             engine: &mut *e as *mut dyn SimEngine,
             rhs_fail_t: f64::NAN,
+            rhs_fail_counts: (0, 0),
             sim_data,
             states_base,
             ders_base: self.ders_base,
@@ -12867,7 +13654,14 @@ impl Driver for IdaDriver {
                     self.retry.close(e)?;
                     continue;
                 }
-                crate::sundials::Stop::Failed(flag) => return Err(sundials_step_failed("IDA", flag, self.t)),
+                crate::sundials::Stop::Failed(flag) => {
+                    // C integrates the model's own state array, so the last accepted
+                    // point is what `drive`'s tail evaluates.
+                    for (i, v) in ida.y().iter().enumerate() {
+                        write_f64(e, states_base + (i as u32) * 8, *v)?;
+                    }
+                    return Err(sundials_step_failed("IDA", flag, self.t));
+                }
             }
             self.work_retries = 0;
             // One-step mode: the step that just ended is an output point of its own
@@ -12923,7 +13717,7 @@ impl Driver for IdaDriver {
     }
 
     fn retry_step(&mut self, e: &mut (dyn SimEngine + 'static), model: &SimModel) -> Result<bool> {
-        let Some(t) = self.retry.undo(e, self.sim_data, &model.layout)? else {
+        let Some(t) = self.retry.undo(e, self.sim_data, &model.layout, true)? else {
             return Ok(false);
         };
         self.rows.truncate(self.retry.rows_mark);
@@ -12975,6 +13769,7 @@ impl GuessStepper {
     pub(crate) fn new(e: &mut (dyn SimEngine + 'static), model: &SimModel, sim_data: u32, t0: f64) -> Result<Self> {
         daskr::auxiliary::xsetf(0); // DASKR's own printing would corrupt the log
         let mut core = SolverCore::new(e, model, sim_data, t0, "dassl", None)?;
+        core.settle_relations = false;
         core.read_states(e)?;
         Ok(GuessStepper { core })
     }
